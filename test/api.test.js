@@ -319,7 +319,7 @@ function startServer() {
     const busy = await claudeIn('r-busy', hold => `WaitFile:${hold},Stop`);
     await until(async () => (await getSession(busy.id)).state === 'working', 'working');
     const before = resumeLaunches().length;
-    assert.deepEqual(await c.call('sessions.restart', { id: busy.id }), { queued: true });
+    assert.deepEqual(await c.call('sessions.restart', { id: busy.id }), { queued: true, reason: 'it is working' });
     assert.equal((await getSession(busy.id)).state, 'working');
     assert.ok(pendingRestart().includes(busy.id));
     plan('SessionStart,Stop,hang'); // what the restarted Claude runs
@@ -330,6 +330,27 @@ function startServer() {
     const sh = await c.call('sessions.create', { kind: 'shell', worktreePath: wt, cols: 80, rows: 24 });
     await assert.rejects(c.call('sessions.restart', { id: sh.id }), /running Claude session/);
     await c.call('sessions.forget', { id: sh.id });
+  });
+
+  await step('sessions.restart: terminal focus reports are not typing; a busy session says why and restarts at once with now', async () => {
+    const f = await claudeIn('r-focus', () => 'Stop');
+    await idleLongEnough(f);
+    await c.call('term.open', { id: f.id, cols: 80, rows: 24 });
+    c.input(f.id, '\x1b[I\x1b[O');
+    c.input(f.id, '\x1b[I');
+    await c.call('hello'); // the server handles messages in order: the input is in by now
+    assert.deepEqual(await c.call('sessions.restart', { id: f.id, cols: 80, rows: 24 }), { restarted: true });
+    await c.call('sessions.forget', { id: f.id });
+    const busy = await claudeIn('r-now', hold => `WaitFile:${hold},Stop`);
+    await until(async () => (await getSession(busy.id)).state === 'working', 'working');
+    assert.deepEqual(await c.call('sessions.restart', { id: busy.id }), { queued: true, reason: 'it is working' });
+    assert.ok(pendingRestart().includes(busy.id));
+    const before = resumeLaunches().length;
+    plan('SessionStart,Stop,hang'); // what the restarted Claude runs
+    assert.deepEqual(await c.call('sessions.restart', { id: busy.id, now: true, cols: 80, rows: 24 }), { restarted: true });
+    assert.ok(!pendingRestart().includes(busy.id), 'no longer waiting');
+    await until(() => resumeLaunches().slice(before).includes(busy.claudeId), 'restarted while its turn was still going');
+    await c.call('sessions.forget', { id: busy.id });
   });
 
   await step('sessions.restartAll: only free Claudes restart now; a working one, one with a subagent running and one with a draft wait', async () => {

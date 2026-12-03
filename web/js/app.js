@@ -17,6 +17,10 @@ import { soundsDialog } from './sounds-dialog.js';
 import { activeKeys, keyHint, withKey, keybindingsDialog, shortcutsOn, setShortcutsOn, NOT_IN_TERMINALS, PUNCT } from './keybindings.js';
 import { openLink } from './viewers.js';
 
+// Reasons from sessions.restart (server/sessions.js notRestartableReason).
+const JUST_FINISHED = 'it only just finished';
+const TYPED_AT_PROMPT = 'text is typed at its prompt';
+
 const app = {
   workspaces: new Map(),
   active: null, // Workspace
@@ -521,7 +525,25 @@ const actions = {
     const name = s ? s.name : 'session';
     try {
       const r = await call('sessions.restart', { id, ...TERM_SIZE });
-      toast(r.queued ? `“${name}” will restart when it finishes.` : `Restarted “${name}”.`, { icon: 'claude', timeout: 3000 });
+      if (r.queued && r.reason === JUST_FINISHED) {
+        toast(`“${name}” restarts in a moment.`, { icon: 'claude', timeout: 3000 });
+        return true;
+      }
+      if (r.queued) {
+        const v = await confirmDialog({
+          title: `Restart “${name}” now?`,
+          detail: `It can’t restart cleanly yet: ${r.reason}. Restart now stops it and resumes the conversation with the Claude installed now.${r.reason === TYPED_AT_PROMPT ? ' Anything typed at its prompt is lost.' : ''}`,
+          buttons: [{ label: 'Restart now', value: 'now', danger: true }, { label: 'When it finishes', value: 'wait' }],
+        });
+        if (v === 'now') {
+          await call('sessions.restart', { id, now: true, ...TERM_SIZE });
+          toast(`Restarted “${name}”.`, { icon: 'claude', timeout: 3000 });
+          return true;
+        }
+        toast(`“${name}” will restart when it finishes.`, { icon: 'claude', timeout: 3000 });
+        return true;
+      }
+      toast(`Restarted “${name}”.`, { icon: 'claude', timeout: 3000 });
       return true;
     } catch (e) {
       toast(e.message, { kind: 'error' });

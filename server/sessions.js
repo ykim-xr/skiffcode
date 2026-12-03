@@ -165,9 +165,18 @@ class Sessions extends EventEmitter {
    * 2 s old: a turn that ends at once after starting a command must not look free.
    */
   restartable(id) {
+    return !!this.live.get(id) && this.notRestartableReason(id) === null;
+  }
+
+  /** Why a live session can't restart cleanly now, as short UI text, or null if it can. Keeps restartable() and the prompt in step. */
+  notRestartableReason(id) {
     const l = this.live.get(id);
-    return !!l && l.state === 'idle' && Date.now() - l.changedAt >= RESTART_IDLE_MS && !l.typedSinceIdle
-      && !this.busy.has(id) && !(this.agentList(id) || []).some(a => a.state === 'running');
+    if (!l || l.state !== 'idle') return 'it is working';
+    if (Date.now() - l.changedAt < RESTART_IDLE_MS) return 'it only just finished';
+    if (l.typedSinceIdle) return 'text is typed at its prompt';
+    if (this.busy.has(id)) return 'a command it started is still running';
+    if ((this.agentList(id) || []).some(a => a.state === 'running')) return 'a subagent is still running';
+    return null;
   }
 
   /** Stop a live Claude session and resume it with its conversation. Cuts off anything it is doing: check restartable() first. */
@@ -183,13 +192,18 @@ class Sessions extends EventEmitter {
     this.state.update(d => { d.pendingRestart = [...new Set([...(d.pendingRestart || []), id])]; });
   }
 
-  /** Restarts one session now, or queues it if it is busy. Returns { restarted } or { queued }. */
-  async restartWhenFree(id, cols, rows) {
+  /**
+   * Restarts one session now, or queues it if it is busy. Returns { restarted } or { queued, reason }.
+   * With `now`, restarts whatever the session is doing and drops any queued restart.
+   */
+  async restartWhenFree(id, cols, rows, { now } = {}) {
     const s = this.state.session(id);
     if (!s || s.kind !== 'claude' || this.stateOf(id) === 'ended') throw new Error('Only a running Claude session can restart');
-    if (!this.restartable(id)) {
+    if (now) {
+      this.state.update(d => { d.pendingRestart = (d.pendingRestart || []).filter(x => x !== id); });
+    } else if (!this.restartable(id)) {
       this.queueRestart(id);
-      return { queued: true };
+      return { queued: true, reason: this.notRestartableReason(id) };
     }
     await this.restart(id, cols, rows);
     return { restarted: true };
@@ -551,9 +565,11 @@ class Sessions extends EventEmitter {
   userInput(id, data) {
     const s = this.state.session(id);
     const l = this.live.get(id);
+    // xterm.js reports focus changes as input when Claude turns on focus reporting; that is not typing.
+    const text = data.toString('latin1').replace(/\x1b\[[IO]/g, '');
+    if (!text) return;
     if (l) l.typedSinceIdle = true;
     if (!s || !l || s.kind !== 'claude' || !needsYou(l.state)) return;
-    const text = data.toString('latin1');
     const esc = text === '\x1b';
     const answered = esc || text.includes('\r') || /^[1-9]$/.test(text);
     if (!answered) return; // arrow keys etc.: still choosing

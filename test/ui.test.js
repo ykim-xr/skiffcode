@@ -3413,6 +3413,27 @@ const G = {};
     assert.equal(await page.evaluate(`${tab(s.id)}.ended`), false);
   });
 
+  await step('Restart in the session menu: a working session asks first; Restart now resumes it at once', async () => {
+    const hold = path.join(tmp, 'hold-busy-restart');
+    plan(`SessionStart,UserPromptSubmit,WaitFile:${hold},Stop,hang`);
+    const wt = await page.evaluate(() => window.skiffcode.active.root);
+    const s = await page.evaluate(w => import('/js/rpc.js').then(r => r.call('sessions.create', { kind: 'claude', worktreePath: w, name: 'busy-restart', cols: 80, rows: 24 })), wt);
+    // prompted: a session that was never prompted restarts as a fresh conversation, not a resume
+    for (let i = 0; i < 100 && !(await page.evaluate(id => import('/js/store.js').then(m => { const x = m.store.sessions.find(y => y.id === id); return !!x && x.state === 'working' && !!x.prompted; }), s.id)); i++) await sleep(100);
+    const resumes = () => fs.readFileSync(process.env.FAKE_LOG, 'utf8').trim().split('\n').map(JSON.parse).filter(l => l.args[l.args.indexOf('--resume') + 1] === s.claudeId).length;
+    plan('SessionStart,Stop,hang');
+    await page.click('.session-row:has-text("busy-restart")', { button: 'right', force: true }); // a working row is redrawn often: it is never "stable"
+    await page.click('.menu-item >> text=Restart');
+    await page.waitForSelector('.modal >> text=/can’t restart cleanly yet: it is working/');
+    await sleep(300);
+    assert.equal(resumes(), 0, 'nothing restarts before you choose');
+    await page.click('.modal .btn >> text=Restart now');
+    await page.waitForSelector('.toast >> text=/^Restarted “busy-restart”/');
+    for (let i = 0; i < 50 && resumes() < 1; i++) await sleep(100);
+    assert.equal(resumes(), 1, 'resumed with --resume while its turn was going');
+    await page.evaluate(id => import('/js/rpc.js').then(r => r.call('sessions.forget', { id })), s.id);
+  });
+
   await step('palette: Restart all Claude sessions asks first, then restarts an idle session with its conversation', async () => {
     plan('SessionStart,UserPromptSubmit,Stop,hang');
     const wt = await page.evaluate(() => window.skiffcode.active.root);
