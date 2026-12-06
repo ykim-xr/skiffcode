@@ -786,6 +786,23 @@ const api = {
     const root = await git.resolveRepoRoot(dir).catch(() => null);
     return { path: dir, parent: dir === '/' ? null : path.dirname(dir), home, repoRoot: root, added: root ? added.has(root) : false, entries };
   },
+  /** New sub-folder (one level) for the "Add repository" browser. */
+  'folders.create'({ parent, name }) {
+    const dir = path.resolve(String(parent || '').trim().replace(/^~(?=\/|$)/, os.homedir()));
+    let st;
+    try { st = fs.statSync(dir); } catch { throw new Error(`Folder not found: ${dir}`); }
+    if (!st.isDirectory()) throw new Error(`Folder not found: ${dir}`);
+    const n = String(name ?? '').trim();
+    if (!n) throw new Error('Enter a folder name');
+    if (n === '.' || n === '..' || /[/\\\0]/.test(n)) throw new Error('A folder name can’t be . or .. or contain / or \\');
+    if (Buffer.byteLength(n) > 255) throw new Error('That name is too long');
+    const target = path.join(dir, n);
+    try { fs.mkdirSync(target); } catch (e) {
+      if (e.code === 'EEXIST') throw new Error(`${n} already exists`);
+      throw new Error(`Can't create ${n}: ${e.code || e.message}`);
+    }
+    return { path: target };
+  },
   /** Claude conversations for this worktree that exist on disk (started anywhere), newest first. */
   'claude.history'({ worktreePath }) {
     const root = rootOf(worktreePath);

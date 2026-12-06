@@ -131,6 +131,25 @@ function startServer() {
     assert.equal(st.repos.find(r => r.name === 'beta').group, id);
   });
 
+  await step('folders.create: makes one new folder; empty, dotted, nested and taken names and a missing parent are refused', async () => {
+    const parent = path.join(tmp, 'newfolders', 'parent');
+    fs.mkdirSync(parent, { recursive: true });
+    const made = await c.call('folders.create', { parent, name: ' fresh ' });
+    assert.equal(made.path, path.join(parent, 'fresh'));
+    assert.ok(fs.statSync(made.path).isDirectory());
+    for (const [p, name, re] of [
+      [parent, 'fresh', /fresh already exists/],
+      [parent, '', /Enter a folder name/],
+      [parent, '..', /can’t be/],
+      [parent, 'a/b', /can’t be/],
+      [parent, '../escape', /can’t be/],
+      [parent, 'x'.repeat(256), /too long/],
+      [path.join(parent, 'missing'), 'x', /Folder not found/],
+    ]) await assert.rejects(c.call('folders.create', { parent: p, name }), re, `${name} in ${p}`);
+    assert.deepEqual(fs.readdirSync(parent), ['fresh']);
+    assert.deepEqual(fs.readdirSync(path.dirname(parent)), ['parent'], 'nothing made outside the parent');
+  });
+
   await step('/api/status counts only clients that answer a ping (a connection that died silently is not open)', async () => {
     const status = async () => (await (await fetch(`http://127.0.0.1:${PORT}/api/status`, { headers: { 'x-skiffcode-token': token } })).json()).clients;
     assert.equal(await status(), 1, 'only the healthy client');

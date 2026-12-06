@@ -3063,6 +3063,25 @@ const G = {};
     assert.equal(await page.evaluate(() => window.__chosen), path.join(outer, 'inner'));
   });
 
+  await step('add repo: New folder makes a folder and opens it; Add then picks it', async () => {
+    await resetUi();
+    const base = path.join(tmp, 'newfolder-base');
+    fs.mkdirSync(base, { recursive: true });
+    await page.evaluate(p => { localStorage.setItem('skiffcode.browseDir', p); window.__chosen = undefined; void import('/js/add-repo-dialog.js').then(m => m.addRepoDialog()).then(v => { window.__chosen = v || null; }); }, base);
+    await page.waitForSelector('.browse-modal');
+    await page.waitForFunction(p => document.querySelector('.browse-row input').value.endsWith(p), 'newfolder-base');
+    await page.click('.browse-row [title="New folder"]');
+    await page.fill('.modal-back:last-child input', 'fresh');
+    await page.click('.modal-back:last-child .btn.primary >> text=Create');
+    await page.waitForSelector('.browse-modal .btn.primary >> text=Add folder fresh');
+    assert.ok((await page.inputValue('.browse-row input')).endsWith('newfolder-base/fresh'));
+    assert.ok(fs.statSync(path.join(base, 'fresh')).isDirectory());
+    assert.equal(await page.evaluate(() => window.__chosen), undefined, 'not added until Add is clicked');
+    await page.click('.browse-modal .btn.primary >> text=Add folder fresh');
+    await page.waitForFunction(() => window.__chosen !== undefined);
+    assert.equal(await page.evaluate(() => window.__chosen), path.join(base, 'fresh'));
+  });
+
   await step('new worktree: a failed branch list shows the error and closes', async () => {
     await resetUi();
     await spySend();

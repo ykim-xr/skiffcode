@@ -27,7 +27,7 @@ A light, Orca-style workspace for **repos → git worktrees → Claude Code sess
 - Stage, discard, commit, push / pull (Ctrl/Shift+click selects several changed files), editable diffs, review vs base; commits expand to their files; a History pane below lists the whole branch log
 - **Stash** all, tracked or staged changes, or just the files you pick, with an optional message; a Stashes section lists every stash with its files and diffs, and applies, pops or drops it
 - **Remove a worktree** with “Remove + delete branch”: it knows squash, rebase and origin-only merges, and a deleted branch can be restored from its toast
-- Plain folders work too (no git); `git init` there and git features turn on
+- Plain folders work too (no git); `git init` there and git features turn on; the add dialog can make a new folder first
 
 **Editor and app**
 - Monaco editor with syntax colors for ~80 languages and F12 go-to-definition; Ctrl+/ and Alt+Shift+A comment lines, also in `.env`, ignore files and Dockerfiles; quick open and search

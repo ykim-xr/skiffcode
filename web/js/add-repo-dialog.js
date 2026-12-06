@@ -2,7 +2,7 @@
 import { h, icon, clear, tildify } from './util.js';
 import { call } from './rpc.js';
 import { store } from './store.js';
-import { modal } from './dialogs.js';
+import { modal, promptDialog } from './dialogs.js';
 
 const LAST = 'skiffcode.browseDir';
 
@@ -20,7 +20,8 @@ export function addRepoDialog() {
       h('div.modal-title', 'Add a repository or folder'),
       h('div.modal-detail.muted', 'Git repositories are marked. Any other folder works too: open it and click “Add folder”.'),
       h('div.browse-row', h('button.icon-btn', { title: 'Up one folder', onclick: () => cur && cur.parent && go(cur.parent) }, icon('up')),
-        h('button.icon-btn', { title: 'Home folder', onclick: () => go('~') }, icon('home')), input),
+        h('button.icon-btn', { title: 'Home folder', onclick: () => go('~') }, icon('home')),
+        h('button.icon-btn', { title: 'New folder', onclick: () => newFolder() }, icon('folder')), input),
       crumbs,
       list,
       err,
@@ -99,6 +100,24 @@ export function addRepoDialog() {
       } catch (e) {
         err.textContent = e.message;
       }
+    }
+
+    // Creates inside validate so a server error (name taken, no permission) shows in the prompt, which stays open.
+    async function newFolder() {
+      if (!cur) return;
+      const parent = cur.path;
+      let made;
+      const name = await promptDialog({
+        title: 'New folder',
+        detail: `In ${tildify(parent, store.home)}`,
+        placeholder: 'my-project',
+        okLabel: 'Create',
+        validate: async v => {
+          if (!v) return 'Enter a folder name';
+          try { made = await call('folders.create', { parent, name: v }); } catch (e) { return e.message; }
+        },
+      });
+      if (name !== undefined && made) void go(made.path);
     }
 
     hidden.addEventListener('change', () => { if (cur) render(); }); // nothing listed yet
