@@ -20,6 +20,14 @@ const SHOTS = process.env.SHOTS || path.join(tmp, 'shots');
 fs.mkdirSync(SHOTS, { recursive: true });
 const sh = (cmd, cwd) => execFileSync('bash', ['-c', cmd], { cwd, encoding: 'utf8' });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+/** Polls fn(arg) in the page until it is truthy. waitForFunction can't do this: it doesn't await a Promise the predicate returns. */
+async function inPageUntil(pg, fn, arg, { timeout = 30000, interval = 100, what = 'condition' } = {}) {
+  const end = Date.now() + timeout;
+  while (!(await pg.evaluate(fn, arg))) {
+    if (Date.now() > end) throw new Error(`Timed out after ${timeout} ms waiting for ${what}`);
+    await sleep(interval);
+  }
+}
 let passed = 0;
 const step = async (name, fn) => {
   try { await fn(); } catch (e) { console.error(`  ✗ ${name}`); throw e; }
@@ -164,13 +172,13 @@ const G = {};
    */
   const quiet = async () => {
     await page.evaluate(() => { window.__quietPrev = null; });
-    await page.waitForFunction(async () => {
+    await inPageUntil(page, async () => {
       const { store } = await import('/js/store.js');
       const fp = window.__fingerprint();
       const same = fp === window.__quietPrev;
       window.__quietPrev = fp;
       return same && window.__pendingCalls() === 0 && !store.sessions.some(s => s.state === 'starting');
-    }, null, { polling: 'raf' });
+    }, null, { what: 'the app to be quiet' });
   };
 
   await page.goto(`http://localhost:${PORT}/?tkn=${token}`);
@@ -1289,7 +1297,7 @@ const G = {};
     // closing the shell tab removes the shell
     await page.hover(`${W} .row-bottom .tab:has-text("shell")`);
     await page.click(`${W} .row-bottom .tab:has-text("shell") .tab-close`);
-    await page.waitForFunction(() => import('/js/store.js').then(m => !m.store.sessions.some(s => s.kind === 'shell')));
+    await inPageUntil(page, () => import('/js/store.js').then(m => !m.store.sessions.some(s => s.kind === 'shell')), null, { what: 'the shell session to be gone from the store' });
     // a second Claude session shows up in the sidebar; closing its tab removes it there too
     plan('SessionStart,hang');
     await page.click(`${W} .row-top .tabbar-actions button[title^="New Claude session"]`);
@@ -1306,11 +1314,11 @@ const G = {};
     for (let i = 0; i < 40 && !launch(); i++) await sleep(50); // the stand-in Claude logs as it starts
     const launched = launch().args;
     assert.equal(launched[launched.indexOf('--name') + 1], 'api tests');
-    await page.waitForFunction(id => import('/js/store.js').then(m => m.store.sessions.find(s => s.id === id)?.state === 'idle'), second);
+    await inPageUntil(page, id => import('/js/store.js').then(m => m.store.sessions.find(s => s.id === id)?.state === 'idle'), second, { what: 'the second Claude session to be idle' });
     await page.click(`${W} .row-top .tab.active .tab-close`);
     await page.click('.modal .btn >> text=Close session');
     await page.waitForFunction(() => document.querySelectorAll('.session-row').length === 1);
-    await page.waitForFunction(id => import('/js/store.js').then(m => !m.store.sessions.some(s => s.id === id)), second, { timeout: 8000 });
+    await inPageUntil(page, id => import('/js/store.js').then(m => !m.store.sessions.some(s => s.id === id)), second, { timeout: 8000, what: 'the closed session to be gone from the store' });
     await shot('03b-sidebar-sync');
   });
 
@@ -3296,8 +3304,7 @@ const G = {};
       const s = await rpc('sessions.create', { kind: 'claude', worktreePath: repo, name, cols: 80, rows: 24 });
       // The fake reads the shared plan file when it starts, which can be late: wait for its launch before the next plan() overwrites it.
       for (let i = 0; i < 300 && !(fs.existsSync(process.env.FAKE_LOG) && fs.readFileSync(process.env.FAKE_LOG, 'utf8').includes(`"--name","${name}"`)); i++) await sleep(100);
-      const want = steps ? 'x !== "starting"' : 'x === "idle"';
-      await page.waitForFunction(new Function('i', `return import('/js/store.js').then(m => { const x = (m.store.sessions.find(y => y.id === i) || {}).state; return ${want}; })`), s.id, { timeout: 15000 });
+      await inPageUntil(page, ({ i, started }) => import('/js/store.js').then(m => { const x = (m.store.sessions.find(y => y.id === i) || {}).state; return started ? x !== 'starting' : x === 'idle'; }), { i: s.id, started: !!steps }, { timeout: 15000, what: `session ${name} to leave starting` });
       return s;
     };
     const pidOf = s => Number(fs.readFileSync(path.join(HOME, 'pty', `${s.id}.sock.pid`), 'utf8').trim().split(/\s+/)[1]);
@@ -3416,7 +3423,7 @@ const G = {};
           assert.equal(await pg.evaluate(() => navigator.clipboard.readText()), 'untouched', 'Ctrl+C does not copy');
           assert.equal(await pg.evaluate(() => window.skiffcode.active.activeTab.term.hasSelection()), true, 'the selection stays');
           await pg.keyboard.press('Meta+c');
-          await pg.waitForFunction(() => navigator.clipboard.readText().then(t => t === 'mac-selection'));
+          await inPageUntil(pg, () => navigator.clipboard.readText().then(t => t === 'mac-selection'), null, { what: 'Meta+c to copy the selection' });
         }],
       ];
       for (const [name, fn] of steps) {
@@ -3436,7 +3443,7 @@ const G = {};
     await page.evaluate(id => window.skiffcode.actions.focusSession(id), s.id); // waits until the state push has brought the session
     const tab = id => `window.skiffcode.active.allTabs().find(t => t.kind === 'session' && t.sessionId === '${id}')`;
     await page.waitForFunction(`(() => { const t = ${tab(s.id)}; return t && t.attached && /first-run/.test(t.term.text || ''); })()`, null, { timeout: 15000 });
-    await page.waitForFunction(id => import('/js/store.js').then(m => { const x = m.store.sessions.find(y => y.id === id); return !!x && x.state === 'idle' && !!x.prompted && Date.now() - x.changedAt > 3300; }), s.id);
+    await inPageUntil(page, id => import('/js/store.js').then(m => { const x = m.store.sessions.find(y => y.id === id); return !!x && x.state === 'idle' && !!x.prompted && Date.now() - x.changedAt > 3300; }), s.id, { what: 'the tab-restart session to be idle for 3.3 s' });
     plan('SessionStart,Stop,sleep:800,Print:second-run,hang');
     await page.click('.session-row:has-text("tab-restart")', { button: 'right' });
     await page.click('.menu-item >> text=Restart');
@@ -3470,7 +3477,7 @@ const G = {};
     const wt = await page.evaluate(() => window.skiffcode.active.root);
     const s = await page.evaluate(w => import('/js/rpc.js').then(r => r.call('sessions.create', { kind: 'claude', worktreePath: w, name: 'restart-me', cols: 80, rows: 24 })), wt);
     // idle for a while: a session that only just went idle waits a few seconds before a restart
-    await page.waitForFunction(id => import('/js/store.js').then(m => { const x = m.store.sessions.find(y => y.id === id); return !!x && x.state === 'idle' && !!x.prompted && Date.now() - x.changedAt > 3300; }), s.id);
+    await inPageUntil(page, id => import('/js/store.js').then(m => { const x = m.store.sessions.find(y => y.id === id); return !!x && x.state === 'idle' && !!x.prompted && Date.now() - x.changedAt > 3300; }), s.id, { what: 'the restart-me session to be idle for 3.3 s' });
     const resumes = () => fs.readFileSync(process.env.FAKE_LOG, 'utf8').trim().split('\n').map(JSON.parse).filter(l => l.args[l.args.indexOf('--resume') + 1] === s.claudeId).length;
     assert.equal(resumes(), 0);
     await page.keyboard.press('Control+Shift+P');
