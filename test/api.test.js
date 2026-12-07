@@ -2286,6 +2286,22 @@ function startServer() {
     await c.call('repos.remove', { path: scratch });
   });
 
+  await step('plain folders: a half-made .git (git init still running) keeps it a folder until git can use it', async () => {
+    const half = path.join(tmp, 'code', 'halfmade');
+    fs.mkdirSync(half);
+    assert.equal((await c.call('repos.add', { path: half })).kind, 'folder');
+    fs.mkdirSync(path.join(half, '.git'));
+    await sleep(3500); // past the 3 s interval, and any watcher event
+    assert.equal((await c.call('hello')).repos.find(x => x.path === half).kind, 'folder', 'still a plain folder');
+    const wts = (await c.call('worktrees.list', { repo: half })).worktrees;
+    assert.deepEqual(wts.map(w => [w.path, w.folder]), [[half, true]], 'listed as a folder, no git error');
+    fs.rmdirSync(path.join(half, '.git'));
+    sh('git init -q -b main', half);
+    await until(async () => (await c.call('hello')).repos.find(x => x.path === half).kind === undefined, 'folder became a repo', 8000);
+    assert.equal((await c.call('worktrees.list', { repo: half })).worktrees[0].branch, 'main');
+    await c.call('repos.remove', { path: half });
+  });
+
   await step('dropped files: copied into the worktree safely; attachments saved outside the repo', async () => {
     const b64 = t => Buffer.from(t).toString('base64');
     await c.call('fs.upload', { root: repo, path: 'drop/in/a.bin', data: b64('\x00\x01binary') });

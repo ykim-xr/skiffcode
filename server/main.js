@@ -176,8 +176,11 @@ const statusCache = new Map(); // path -> { at, value, pending }
 const baseCache = new Map();
 
 async function worktreesOf(repo) {
+  let wts;
   if (repo.kind === 'folder') {
-    if (!isGitDir(repo.path)) {
+    // `git init` makes .git before it fills it in: stay a plain folder until git can use it. The watcher and the interval retry.
+    wts = isGitDir(repo.path) ? await git.listWorktrees(repo.path).catch(() => null) : null;
+    if (!wts) {
       // A plain folder: one "worktree", itself.
       const one = [{ path: repo.path, branch: null, head: '', isMain: true, folder: true }];
       knownRoots.add(repo.path);
@@ -188,8 +191,9 @@ async function worktreesOf(repo) {
     state.update(d => { const r = d.repos.find(x => x.path === repo.path); if (r) delete r.kind; });
     delete repo.kind;
     setImmediate(() => announceGit(repo.path));
+  } else {
+    wts = await git.listWorktrees(repo.path);
   }
-  const wts = await git.listWorktrees(repo.path);
   for (const w of wts) knownRoots.add(w.path);
   rootsByRepo.set(repo.path, new Set(wts.map(w => w.path)));
   return wts;
