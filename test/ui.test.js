@@ -2149,6 +2149,18 @@ const G = {};
     assert.ok(!fs.existsSync(file(seeds[2])) && !fs.existsSync(file(seeds[3])), 'files deleted');
     assert.ok(fs.existsSync(file(seeds[0])) && fs.existsSync(file(seeds[1])), 'the others stay');
     assert.equal(await page.locator(`${row(seeds[0])}, ${row(seeds[1])}`).count(), 2);
+    // Select all adds every row that can be deleted now; the running and the freshly written one stay out
+    const pickCount = await page.locator('.sm-modal .sm-row input[type=checkbox][title="Select"]').count();
+    assert.ok(pickCount >= 2, `rows to select: ${pickCount}`);
+    assert.equal((await page.textContent('.sm-modal .sm-bar .link >> text=Select all')).trim(), `Select all · ${pickCount}`);
+    await page.click('.sm-modal .sm-bar .link >> text=Select all');
+    await page.waitForSelector(`.sm-modal .sm-bar >> text=${pickCount} selected`);
+    assert.equal(await page.locator('.sm-modal .sm-row input[type=checkbox]:checked').count(), pickCount);
+    assert.equal(await page.isChecked(`${row(fresh)} input[type=checkbox]`), false, 'a row in use is not added');
+    assert.equal(await page.isChecked(`${row(runner)} input[type=checkbox]`), false, 'a running row is not added');
+    assert.equal(await page.locator('.sm-modal .sm-bar .link:visible >> text=Select all').count(), 0, 'nothing left to add');
+    await page.click('.sm-modal .sm-bar .link >> text=Clear');
+    await page.waitForSelector('.sm-modal .sm-bar >> text=Nothing selected');
     // a session running in SkiffCode can be picked by hand: it is stopped, then deleted
     const runCb = `${row(runner)} input[type=checkbox]`;
     assert.equal(await page.isDisabled(runCb), false);

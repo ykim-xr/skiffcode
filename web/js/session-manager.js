@@ -42,6 +42,7 @@ export async function sessionManager(app, scope = {}) {
   const search = h('input.input.sm-search', { placeholder: 'Search title, prompt, folder, branch or ID', spellcheck: 'false' });
   const body = h('div.sm-body', h('div.muted.sm-empty', 'Looking for conversations…'));
   const selText = h('span.sm-selected');
+  const selectAll = h('button.link', { title: 'Select every conversation listed that can be deleted now (not running or in use)', onclick: () => { for (const c of pickable) selected.add(c.id); render(); } });
   const clearSel = h('button.link', { onclick: () => { selected.clear(); render(); } }, 'Clear');
   const del = h('button.btn.danger', { onclick: () => void removeIds([...selected]) }, 'Delete…');
   const suggest = h('div.sm-suggest');
@@ -62,7 +63,7 @@ export async function sessionManager(app, scope = {}) {
       h('div.sm-line', chips('Where', 'where', WHERE), chips('Last active', 'age', AGE)),
       h('div.sm-line', chips('State', 'state', STATE), chips('Sort', 'sort', SORT))),
     suggest, err, notice, body,
-    h('div.sm-bar', selText, clearSel, del),
+    h('div.sm-bar', selText, selectAll, clearSel, del),
   ], { wide: true, onClose: () => { off(); document.removeEventListener('keydown', slash, true); } });
   m.box.classList.add('sm-modal');
   // Store changes come several times a second while Claude runs: redraw only when something a row shows has changed.
@@ -101,6 +102,7 @@ export async function sessionManager(app, scope = {}) {
     return { held, running, stopped: !running && held.length > 0, where, block, branch: branchOf(c) };
   }
   let infos = new Map();
+  let pickable = []; // listed, selectable and not yet selected, as of the last render
   // for group checkboxes and suggestions: a blocked row is only ever picked by hand
   const selectable = c => !infos.get(c.id).block;
   const inScope = c => (!sc.worktree || c.worktreePath === sc.worktree) && (!sc.repo || c.repoPath === sc.repo);
@@ -282,6 +284,9 @@ export async function sessionManager(app, scope = {}) {
     }
     body.scrollTop = top;
 
+    pickable = shown.filter(c => selectable(c) && !selected.has(c.id));
+    selectAll.textContent = `Select all · ${pickable.length}`;
+    selectAll.classList.toggle('hidden', !pickable.length);
     const chosen = all.filter(c => selected.has(c.id));
     selText.textContent = chosen.length ? `${chosen.length} selected · ${fmtSize(sum(chosen, c => c.size))}` : 'Nothing selected';
     clearSel.classList.toggle('hidden', !chosen.length);
