@@ -67,15 +67,15 @@ Optional: `sudo apt install ripgrep` for faster search.
 | `skiffcode [dir]` | open SkiffCode (and add / show a repo or folder) |
 | `skiffcode new <repo> <branch> [-b <base>] --name <session> [--prompt <text>]` | worktree for the branch (created if needed, from `<base>`, e.g. `origin/develop`, fetched first) + a named Claude session in it |
 | `skiffcode claude <worktree> --name <session> [--prompt <text>]` | another Claude session in a worktree or folder |
-| `skiffcode list [--json]` | repos, worktrees and sessions |
-| `skiffcode stop <session>` | stop one session; `<session>` is a name, an id or an id prefix (see `list`; in a session, `$SKIFFCODE_SESSION_ID`) |
-| `skiffcode restart <session> [--now] [--prompt <text>]` | restart a Claude session when it is free (`--now`: at once), or start a stopped one again; the prompt is sent once after the start |
-| `skiffcode delete <session> [--yes]` | stop a session, remove it and delete its Claude conversation for good; asks first (`--yes`: don't ask) |
+| `skiffcode list [--json]` | repos, worktrees and sessions, with the context a running Claude session has used (`ctx`) |
+| `skiffcode stop <session> [--now]` | stop one session (a busy Claude session only with `--now`); `<session>` is a name, an id or an id prefix (see `list`; in a session, `$SKIFFCODE_SESSION_ID`) |
+| `skiffcode restart <session> [--now] [--fresh] [--prompt <text>]` | restart a Claude session when it is free (`--now`: at once), or start a stopped one again; `--fresh` starts a new conversation in the same session; the prompt is sent once after the start |
+| `skiffcode delete <session> [--now] [--yes]` | stop a session, remove it and delete its Claude conversation for good; asks first (`--yes`: don't ask); a busy Claude session only with `--now` |
 | `skiffcode update` | update to the latest version; sessions keep running |
 | `skiffcode status` · `stop` · `restart` · `logs` · `version` | manage the server |
 | `~/.local/share/skiffcode/src/uninstall.sh` | uninstall (`--purge` also removes settings) |
 
-`new` and `claude` also take `--prompt -` (prompt from stdin), `--no-claude`, `--no-show` and `--json`, so scripts and Claude skills can set up workspaces.
+`new` and `claude` also take `--prompt -` (prompt from stdin), `--no-claude`, `--no-show` and `--json`, so scripts and Claude skills can set up workspaces. A prompt from the CLI starts with a line saying so, and which session sent it.
 
 ## Keys
 

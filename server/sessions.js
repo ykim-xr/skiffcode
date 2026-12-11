@@ -127,14 +127,32 @@ class Sessions extends EventEmitter {
       const s = this.state.session(id);
       if (!s) throw new Error('No such session');
       if (hostAlive(this.sock(id))) return s;
-      if (s.kind === 'claude' && !s.prompted && !fs.existsSync(path.join(this.statusDir, `${id}.prompted`))) {
+      const fresh = s.kind === 'claude' && !!s.freshStart;
+      if (fresh) this.dropConversation(id);
+      else if (s.kind === 'claude' && !s.prompted && !fs.existsSync(path.join(this.statusDir, `${id}.prompted`))) {
         // Nothing to resume yet: fresh conversation under a new id.
         this.state.update(d => { const x = d.sessions.find(y => y.id === id); if (x) x.claudeId = crypto.randomUUID(); });
       }
       this.setState(id, s.kind === 'shell' ? 'running' : 'starting', true);
-      await this.launch(this.state.session(id), cols, rows, { preload: true });
+      // A new conversation shows no old output.
+      await this.launch(this.state.session(id), cols, rows, { preload: !fresh });
       return this.state.session(id);
     });
+  }
+
+  /**
+   * The next start begins a new conversation under a new id. Clears what belongs to the old one:
+   * its .statusline would switch the session back to it (readStatusLine), and its context, model,
+   * cost and subagents would show as this one's. The old transcript stays (Resume list).
+   * Peer links and a pending rename (.title) belong to the SkiffCode session, so they stay.
+   */
+  dropConversation(id) {
+    for (const ext of ['.prompted', '.statusline', '.agents']) fs.rmSync(path.join(this.statusDir, id + ext), { force: true });
+    this.info.delete(id);
+    this.agents.delete(id);
+    const l = this.live.get(id);
+    if (l) l.claudeName = undefined;
+    this.state.update(d => { const x = d.sessions.find(y => y.id === id); if (x) { x.claudeId = crypto.randomUUID(); x.prompted = false; delete x.freshStart; } });
   }
 
   /** Runs launches of one session one after another: a second resume then finds the first one's host. */
@@ -196,10 +214,11 @@ class Sessions extends EventEmitter {
    * Restarts one session now, or queues it if it is busy. Returns { restarted } or { queued, reason }.
    * With `now`, restarts whatever the session is doing and drops any queued restart.
    */
-  async restartWhenFree(id, cols, rows, { now, prompt } = {}) {
+  async restartWhenFree(id, cols, rows, { now, prompt, fresh } = {}) {
     const s = this.state.session(id);
     if (!s || s.kind !== 'claude' || this.stateOf(id) === 'ended') throw new Error('Only a running Claude session can restart');
     this.setNextPrompt(id, prompt);
+    if (fresh) this.setFreshStart(id);
     if (!now && !this.restartable(id)) {
       this.queueRestart(id);
       return { queued: true, reason: this.notRestartableReason(id) };
@@ -215,6 +234,11 @@ class Sessions extends EventEmitter {
     const text = typeof prompt === 'string' ? prompt.trim() : '';
     if (!text) return;
     this.state.update(d => { const x = d.sessions.find(y => y.id === id); if (x) x.initialPrompt = text; });
+  }
+
+  /** The next start of this Claude session begins a new conversation (once, like the prompt). */
+  setFreshStart(id) {
+    this.state.update(d => { const x = d.sessions.find(y => y.id === id); if (x && x.kind === 'claude') x.freshStart = true; });
   }
 
   /** Restarts the free Claude sessions now. A busy one is never cut off: it restarts when it is free (see settleRestart). */
@@ -243,7 +267,7 @@ class Sessions extends EventEmitter {
     if (!ended && !this.restartable(id)) return;
     this.state.update(d => {
       d.pendingRestart = d.pendingRestart.filter(x => x !== id);
-      if (ended) { const x = d.sessions.find(y => y.id === id); if (x) delete x.initialPrompt; } // a later manual resume must not send it
+      if (ended) { const x = d.sessions.find(y => y.id === id); if (x) { delete x.initialPrompt; delete x.freshStart; } } // a later manual resume must not send it
     });
     if (!ended) this.restart(id).catch(e => this.emit('restartFailed', { id, message: e.message }));
   }

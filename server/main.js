@@ -1556,10 +1556,34 @@ function findSession(ref) {
   return found[0];
 }
 
+/**
+ * A prompt from the launcher, with a first line that tells the receiving Claude where it came from.
+ * Only the exact id of a known session names a sender. Blank text stays no prompt.
+ */
+function cliPrompt(prompt, from) {
+  if (typeof prompt !== 'string' || !prompt.trim()) return '';
+  const sender = typeof from === 'string' && state.sessions.find(s => s.id === from);
+  let by = 'sent from a terminal outside a session';
+  if (sender) {
+    // One line the receiver trusts: a name must not end it early or start a second one.
+    let name = String(sender.name).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ').replace(/"/g, "'").replace(/\[/g, '(').replace(/\]/g, ')');
+    if (name.length > 80) name = name.slice(0, 79) + '…';
+    by = `sent by session "${name}" (${sender.id.slice(0, 8)})`;
+  }
+  return `[skiffcode CLI prompt, ${by}, not typed by the user]\n\n${prompt}`;
+}
+
+/** Why the CLI won't stop or delete this live Claude session without --now, or null. */
+function cliBusy(s, now, verb) {
+  if (now || s.kind !== 'claude' || sessions.stateOf(s.id) === 'ended') return null;
+  const reason = sessions.notRestartableReason(s.id);
+  return reason && `“${s.name}” is busy (${reason}). Use --now to ${verb} it anyway.`;
+}
+
 /** Commands from the `skiffcode` launcher, for scripts and Claude skills. */
 const cli = {
   /** Worktree for <branch> in the repo at <dir> (created if needed) + a Claude session in it. */
-  async new({ dir, branch, base, name, prompt, claude = true, show = true }) {
+  async new({ dir, branch, base, name, prompt, from, claude = true, show = true }) {
     if (!dir || !branch) throw new Error('usage: skiffcode new <repo-dir> <branch> [-b|--base <ref>] [--name <session name>] [--prompt <text>]');
     const repo = await addRepo(dir);
     broadcast('state', snapshot());
@@ -1585,59 +1609,69 @@ const cli = {
       created = true;
     }
     let session = null;
-    if (claude) session = await sessions.create({ kind: 'claude', repoPath: repo.path, worktreePath: wt.path, branch: wt.branch, name, prompt, ...TERM_SIZE });
+    if (claude) session = await sessions.create({ kind: 'claude', repoPath: repo.path, worktreePath: wt.path, branch: wt.branch, name, prompt: cliPrompt(prompt, from), ...TERM_SIZE });
     if (show) broadcast('open.worktree', { path: wt.path, repo: repo.path, session: session && session.id });
     return { repo: repo.path, worktree: wt.path, branch: wt.branch, created, session: session && { id: session.id, name: session.name } };
   },
   /** A new Claude session in an existing worktree (or repo folder). */
-  async claude({ dir, name, prompt, show = true }) {
+  async claude({ dir, name, prompt, from, show = true }) {
     if (!dir) throw new Error('usage: skiffcode claude <worktree-dir> [--name <session name>] [--prompt <text>]');
     const repo = await addRepo(dir);
     const root = rootOf(realpath(dir));
     const wt = (await worktreesOf(repo)).find(w => w.path === root) || { path: root };
-    const session = await sessions.create({ kind: 'claude', repoPath: repo.path, worktreePath: wt.path, branch: wt.branch, name, prompt, ...TERM_SIZE });
+    const session = await sessions.create({ kind: 'claude', repoPath: repo.path, worktreePath: wt.path, branch: wt.branch, name, prompt: cliPrompt(prompt, from), ...TERM_SIZE });
     if (show) broadcast('open.worktree', { path: wt.path, repo: repo.path, session: session.id });
     return { repo: repo.path, worktree: wt.path, branch: wt.branch, session: { id: session.id, name: session.name } };
   },
-  /** Stops a session (the conversation stays resumable). */
-  async stop({ session }) {
+  /** Stops a session (the conversation stays resumable). A busy Claude session only with `now`. */
+  async stop({ session, now }) {
     const s = findSession(session);
     if (sessions.stateOf(s.id) === 'ended') return { id: s.id, name: s.name, stopped: false };
+    const busy = cliBusy(s, now, 'stop');
+    if (busy) throw new Error(busy);
     await sessions.stop(s.id);
     return { id: s.id, name: s.name, stopped: true };
   },
-  /** Restarts a Claude session when it is free (or at once with `now`), or starts an ended one again. */
-  async restart({ session, now, prompt }) {
+  /**
+   * Restarts a Claude session when it is free (or at once with `now`), or starts an ended one again.
+   * With `fresh`, that start begins a new conversation in the same session.
+   */
+  async restart({ session, now, prompt, fresh, from }) {
     const s = findSession(session);
-    const text = typeof prompt === 'string' && prompt.trim() ? prompt : '';
+    const text = cliPrompt(prompt, from);
     if (s.kind !== 'claude' && text) throw new Error('Only a Claude session takes a prompt');
+    if (s.kind !== 'claude' && fresh) throw new Error('Only a Claude session has a conversation to start fresh');
     if (sessions.stateOf(s.id) === 'ended') {
       sessions.setNextPrompt(s.id, text);
+      if (fresh) sessions.setFreshStart(s.id);
       await sessions.resume(s.id, TERM_SIZE.cols, TERM_SIZE.rows);
-      return { id: s.id, name: s.name, started: true };
+      return { id: s.id, name: s.name, started: true, fresh: !!fresh };
     }
     if (s.kind !== 'claude') throw new Error('Only a Claude session can restart');
-    const r = await sessions.restartWhenFree(s.id, TERM_SIZE.cols, TERM_SIZE.rows, { now: !!now, prompt: text });
-    return { ...r, id: s.id, name: s.name };
+    const r = await sessions.restartWhenFree(s.id, TERM_SIZE.cols, TERM_SIZE.rows, { now: !!now, prompt: text, fresh: !!fresh });
+    return { ...r, id: s.id, name: s.name, fresh: !!fresh };
   },
   /**
    * Deletes a session and its saved Claude conversation for good. Without `confirm: true` it only
-   * describes the session, so a caller that forgets the flag deletes nothing.
+   * describes the session (and `busy`: why it won't go without `now`), so a caller that forgets the flag deletes nothing.
    */
-  async delete({ session, confirm }) {
+  async delete({ session, confirm, now }) {
     const s = findSession(session);
-    if (confirm !== true) return { id: s.id, name: s.name, kind: s.kind, worktree: s.worktreePath, state: sessions.stateOf(s.id), confirm: true };
+    const busy = cliBusy(s, now, 'delete');
+    if (confirm !== true) return { id: s.id, name: s.name, kind: s.kind, worktree: s.worktreePath, state: sessions.stateOf(s.id), confirm: true, busy: busy || undefined };
+    if (busy) throw new Error(busy);
     const cid = s.kind === 'claude' ? s.claudeId : null;
     const { deleted } = await api['sessions.purge']({ id: s.id });
     console.log(`skiffcode: deleted session ${s.id} “${s.name}” (${s.kind}) in ${s.worktreePath}, Claude conversation ${cid || 'none'}, ${deleted.length} paths`);
     return { id: s.id, name: s.name, kind: s.kind, deleted: deleted.length };
   },
-  /** Repos, worktrees and sessions, for scripts. */
+  /** Repos, worktrees and sessions, for scripts. A running Claude session has its context use, when known. */
   async list() {
+    const listed = s => ({ id: s.id, kind: s.kind, name: s.name, state: s.state, contextPct: s.kind === 'claude' && s.state !== 'ended' && typeof s.contextPct === 'number' ? s.contextPct : undefined });
     const out = [];
     for (const r of state.repos) {
       const wts = await worktreesOf(r).catch(() => []);
-      out.push({ repo: r.path, name: r.name, worktrees: wts.map(w => ({ path: w.path, branch: w.branch, sessions: sessions.list().filter(s => s.worktreePath === w.path).map(s => ({ id: s.id, kind: s.kind, name: s.name, state: s.state })) })) });
+      out.push({ repo: r.path, name: r.name, worktrees: wts.map(w => ({ path: w.path, branch: w.branch, sessions: sessions.list().filter(s => s.worktreePath === w.path).map(listed) })) });
     }
     return out;
   },
