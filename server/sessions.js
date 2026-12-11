@@ -114,7 +114,7 @@ class Sessions extends EventEmitter {
       createdAt: Date.now(),
       prompted: !!resumeClaudeId, // an existing conversation: start with --resume
       command: command || undefined, // shells only: run this first (e.g. `claude auth login`)
-      initialPrompt: kind === 'claude' && !resumeClaudeId && prompt && String(prompt).trim() ? String(prompt) : undefined, // sent once, on first start
+      initialPrompt: kind === 'claude' && !resumeClaudeId && prompt && String(prompt).trim() ? String(prompt) : undefined, // sent once, on the next start
     };
     this.live.set(rec.id, { state: kind === 'shell' ? 'running' : 'starting', changedAt: Date.now(), localAt: Date.now() });
     this.state.update(d => void d.sessions.push(rec));
@@ -196,17 +196,25 @@ class Sessions extends EventEmitter {
    * Restarts one session now, or queues it if it is busy. Returns { restarted } or { queued, reason }.
    * With `now`, restarts whatever the session is doing and drops any queued restart.
    */
-  async restartWhenFree(id, cols, rows, { now } = {}) {
+  async restartWhenFree(id, cols, rows, { now, prompt } = {}) {
     const s = this.state.session(id);
     if (!s || s.kind !== 'claude' || this.stateOf(id) === 'ended') throw new Error('Only a running Claude session can restart');
-    if (now) {
-      this.state.update(d => { d.pendingRestart = (d.pendingRestart || []).filter(x => x !== id); });
-    } else if (!this.restartable(id)) {
+    this.setNextPrompt(id, prompt);
+    if (!now && !this.restartable(id)) {
       this.queueRestart(id);
       return { queued: true, reason: this.notRestartableReason(id) };
     }
+    // Out of the queue first: restart() ends the session, and settleRestart would take that for a stop and clear the prompt.
+    this.state.update(d => { d.pendingRestart = (d.pendingRestart || []).filter(x => x !== id); });
     await this.restart(id, cols, rows);
     return { restarted: true };
+  }
+
+  /** Sets the prompt the next start sends once. Blank text sets nothing. */
+  setNextPrompt(id, prompt) {
+    const text = typeof prompt === 'string' ? prompt.trim() : '';
+    if (!text) return;
+    this.state.update(d => { const x = d.sessions.find(y => y.id === id); if (x) x.initialPrompt = text; });
   }
 
   /** Restarts the free Claude sessions now. A busy one is never cut off: it restarts when it is free (see settleRestart). */
@@ -233,7 +241,10 @@ class Sessions extends EventEmitter {
     if (this.starting) return; // the first states are guesses
     const ended = this.stateOf(id) === 'ended';
     if (!ended && !this.restartable(id)) return;
-    this.state.update(d => { d.pendingRestart = d.pendingRestart.filter(x => x !== id); });
+    this.state.update(d => {
+      d.pendingRestart = d.pendingRestart.filter(x => x !== id);
+      if (ended) { const x = d.sessions.find(y => y.id === id); if (x) delete x.initialPrompt; } // a later manual resume must not send it
+    });
     if (!ended) this.restart(id).catch(e => this.emit('restartFailed', { id, message: e.message }));
   }
 
@@ -302,7 +313,7 @@ class Sessions extends EventEmitter {
     const args = s.prompted ? ['--resume', s.claudeId] : ['--session-id', s.claudeId];
     if (!s.prompted && cfg.nameClaudeSessions !== false) args.push('--name', s.name);
     args.push('--settings', this.hookFile, ...(cfg.claudeArgs || []));
-    if (!s.prompted && s.initialPrompt) args.push('--', s.initialPrompt);
+    if (s.initialPrompt) args.push('--', s.initialPrompt);
     return `${cmd} ${args.map(shq).join(' ')}`;
   }
 
@@ -328,7 +339,7 @@ class Sessions extends EventEmitter {
     else delete env.SKIFFCODE_USER_STATUSLINE;
     if (preload && fs.existsSync(this.logFile(s.id))) env.SKIFFCODE_PTY_PRELOAD = this.logFile(s.id);
     await spawnHost({ sock: this.sock(s.id), cols, rows, cwd: s.worktreePath, command, env });
-    // The first prompt is passed once; a later restart must not send it again.
+    // The prompt is passed once; a later restart must not send it again.
     if (s.initialPrompt) this.state.update(d => { const x = d.sessions.find(y => y.id === s.id); if (x) delete x.initialPrompt; });
     this.emit('change');
   }

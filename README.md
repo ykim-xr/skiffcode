@@ -68,6 +68,9 @@ Optional: `sudo apt install ripgrep` for faster search.
 | `skiffcode new <repo> <branch> [-b <base>] --name <session> [--prompt <text>]` | worktree for the branch (created if needed, from `<base>`, e.g. `origin/develop`, fetched first) + a named Claude session in it |
 | `skiffcode claude <worktree> --name <session> [--prompt <text>]` | another Claude session in a worktree or folder |
 | `skiffcode list [--json]` | repos, worktrees and sessions |
+| `skiffcode stop <session>` | stop one session; `<session>` is a name, an id or an id prefix (see `list`; in a session, `$SKIFFCODE_SESSION_ID`) |
+| `skiffcode restart <session> [--now] [--prompt <text>]` | restart a Claude session when it is free (`--now`: at once), or start a stopped one again; the prompt is sent once after the start |
+| `skiffcode delete <session> [--yes]` | stop a session, remove it and delete its Claude conversation for good; asks first (`--yes`: don't ask) |
 | `skiffcode update` | update to the latest version; sessions keep running |
 | `skiffcode status` · `stop` · `restart` · `logs` · `version` | manage the server |
 | `~/.local/share/skiffcode/src/uninstall.sh` | uninstall (`--purge` also removes settings) |

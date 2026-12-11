@@ -9,6 +9,14 @@
 #                            + a Claude session in it
 #   skiffcode claude <worktree> [--name <session>] [--prompt <text>|-]   new Claude session there
 #   skiffcode list [--json]  repos, worktrees and sessions
+#   skiffcode stop <session>   stop one session (a Claude conversation stays resumable)
+#   skiffcode restart <session> [--now] [--prompt <text>|-]
+#                            restart a Claude session when it is free, or at once with --now;
+#                            a stopped session starts again. The prompt is sent once, on that start.
+#   skiffcode delete <session> [--yes]
+#                            stop a session, remove it and delete its Claude conversation (asks first)
+#                            <session> is a name, an id or an id prefix (see: skiffcode list);
+#                            inside a session, $SKIFFCODE_SESSION_ID names that session
 #   skiffcode update         get the latest version from GitHub and reinstall (sessions keep running)
 #   skiffcode version
 #
@@ -189,11 +197,11 @@ open_url() { # url, app(1/0)
   fi
 }
 
-# ---- commands for scripts and Claude skills: new / claude / list
+# ---- commands for scripts and Claude skills: new / claude / list / stop <session> / restart <session> / delete <session>
 cli() {
   local cmd="$1"; shift
   local -a pos=()
-  local base="" name="" prompt="" claude=1 show=1 json=0
+  local base="" name="" prompt="" claude=1 show=1 json=0 now=0 yes=0
   while (($#)); do
     case "$1" in -b|--base|-n|--name|-p|--prompt) (($# >= 2)) || die "$1 needs a value" ;; esac
     case "$1" in
@@ -206,30 +214,46 @@ cli() {
       --no-claude) claude=0; shift ;;
       --no-show) show=0; shift ;;
       --json) json=1; shift ;;
-      -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      --now) now=1; shift ;;
+      -y|--yes) yes=1; shift ;;
+      -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
       -*) die "unknown option: $1" ;;
       *) pos+=("$1"); shift ;;
     esac
   done
   [[ "$prompt" == "-" ]] && prompt="$(cat)"
-  local dir=""
-  if [[ "$cmd" != list ]]; then
+  local dir="" session=""
+  if [[ "$cmd" == stop || "$cmd" == restart || "$cmd" == delete ]]; then
+    [[ -n "${pos[0]:-}" ]] || die "usage: skiffcode $cmd <session>$([[ $cmd == restart ]] && echo ' [--now] [--prompt <text>|-]')$([[ $cmd == delete ]] && echo ' [--yes]')  (see: skiffcode list)"
+    session="${pos[0]}"
+  elif [[ "$cmd" != list ]]; then
     [[ -n "${pos[0]:-}" ]] || die "usage: skiffcode $cmd <folder> …  (see: skiffcode --help)"
     [[ -d "${pos[0]}" ]] || die "not a folder: ${pos[0]}"
     dir="$(cd "${pos[0]}" && pwd -P)"
   fi
   start >&2
-  SKIFFCODE_TOKEN="$(token)" CLI_CMD="$cmd" CLI_DIR="$dir" CLI_BRANCH="${pos[1]:-}" CLI_BASE="$base" CLI_NAME="$name" CLI_PROMPT="$prompt" \
+  if [[ "$cmd" == delete ]]; then
+    local tty=0; [[ -t 0 ]] && tty=1
+    cli_delete "$session" "$yes" "$tty" "$json"
+    return
+  fi
+  SKIFFCODE_TOKEN="$(token)" CLI_CMD="$cmd" CLI_DIR="$dir" CLI_SESSION="$session" CLI_NOW="$now" CLI_BRANCH="${pos[1]:-}" CLI_BASE="$base" CLI_NAME="$name" CLI_PROMPT="$prompt" \
   CLI_CLAUDE="$claude" CLI_SHOW="$show" CLI_JSON="$json" node -e '
     const e = process.env;
-    const args = { dir: e.CLI_DIR || undefined, branch: e.CLI_BRANCH || undefined, base: e.CLI_BASE || undefined, name: e.CLI_NAME || undefined, prompt: e.CLI_PROMPT || undefined, claude: e.CLI_CLAUDE === "1", show: e.CLI_SHOW === "1" };
+    const args = { dir: e.CLI_DIR || undefined, branch: e.CLI_BRANCH || undefined, base: e.CLI_BASE || undefined, name: e.CLI_NAME || undefined, prompt: e.CLI_PROMPT || undefined, session: e.CLI_SESSION || undefined, now: e.CLI_NOW === "1", claude: e.CLI_CLAUDE === "1", show: e.CLI_SHOW === "1" };
     fetch(`http://127.0.0.1:${process.argv[1]}/api/cli`, { method: "POST", headers: { "x-skiffcode-token": e.SKIFFCODE_TOKEN, "content-type": "application/json" }, body: JSON.stringify({ cmd: e.CLI_CMD, args }) })
       .then(r => r.json()).then(j => {
         if (!j.ok) { console.error("skiffcode: " + j.error); process.exit(1); }
         const r = j.result;
         if (e.CLI_JSON === "1") return console.log(JSON.stringify(r, null, 2));
         if (e.CLI_CMD === "list") {
-          for (const repo of r) { console.log(`${repo.name}  ${repo.repo}`); for (const w of repo.worktrees) { console.log(`  ${w.branch || "(detached)"}  ${w.path}`); for (const s of w.sessions) console.log(`    ${s.kind === "claude" ? "claude" : "shell "}  ${s.name}  (${s.state})`); } }
+          for (const repo of r) { console.log(`${repo.name}  ${repo.repo}`); for (const w of repo.worktrees) { console.log(`  ${w.branch || "(detached)"}  ${w.path}`); for (const s of w.sessions) console.log(`    ${s.kind === "claude" ? "claude" : "shell "}  ${s.name}  (${s.state})  ${s.id.slice(0, 8)}`); } }
+          return;
+        }
+        if (e.CLI_CMD === "stop") return console.log(r.stopped ? `Stopped “${r.name}”` : `“${r.name}” is not running`);
+        if (e.CLI_CMD === "restart") {
+          if (r.queued) console.log(`“${r.name}” restarts when it is free (${r.reason}). Use --now to restart it at once.`);
+          else console.log(r.started ? `Started “${r.name}” again` : `Restarted “${r.name}”`);
           return;
         }
         if (r.created !== undefined) console.log(`Worktree  ${r.branch}  ${r.worktree}${r.created ? "  (created)" : "  (existing)"}`);
@@ -238,8 +262,36 @@ cli() {
       }).catch(err => { console.error("skiffcode: " + err.message); process.exit(1); });
   ' "$PORT"
 }
+
+# Deletes for good, so it fails closed: the first call only resolves the session; the second
+# names it by its full id and is made only after --yes or a "y" typed at a terminal.
+cli_delete() {
+  SKIFFCODE_TOKEN="$(token)" CLI_SESSION="$1" CLI_YES="$2" CLI_TTY="$3" CLI_JSON="$4" node -e '
+    const e = process.env;
+    const post = args => fetch(`http://127.0.0.1:${process.argv[1]}/api/cli`, { method: "POST", headers: { "x-skiffcode-token": e.SKIFFCODE_TOKEN, "content-type": "application/json" }, body: JSON.stringify({ cmd: "delete", args }) })
+      .then(r => r.json()).then(j => { if (!j.ok) throw new Error(j.error); return j.result; });
+    const ask = q => new Promise(done => {
+      const rl = require("readline").createInterface({ input: process.stdin, output: process.stderr });
+      rl.on("close", () => done(""));
+      rl.question(q, a => { done(a); rl.close(); });
+    });
+    (async () => {
+      const s = await post({ session: e.CLI_SESSION });
+      const claude = s.kind === "claude";
+      if (e.CLI_YES !== "1") {
+        if (e.CLI_TTY !== "1") { console.error(`skiffcode: add --yes to delete “${s.name}”${claude ? " and its conversation" : ""} without asking`); process.exit(1); }
+        const a = await ask(`Delete “${s.name}” (${claude ? "claude" : "shell"}, ${s.state}) in ${s.worktree}${claude ? " and its saved conversation" : ""}? This can\x27t be undone. [y/N] `);
+        if (!/^(y|yes)$/i.test(a.trim())) { console.error("Not deleted."); process.exit(1); }
+      }
+      const r = await post({ session: s.id, confirm: true });
+      if (e.CLI_JSON === "1") return console.log(JSON.stringify(r, null, 2));
+      console.log(`Deleted “${r.name}”${r.kind === "claude" ? " and its conversation" : ""}`);
+    })().catch(err => { console.error("skiffcode: " + err.message); process.exit(1); });
+  ' "$PORT"
+}
 case "${1:-}" in
-  new|claude|list) c="$1"; shift; cli "$c" "$@"; exit $? ;;
+  new|claude|list|delete) c="$1"; shift; cli "$c" "$@"; exit $? ;;
+  stop|restart) if (($# > 1)); then c="$1"; shift; cli "$c" "$@"; exit $?; fi ;;
 esac
 
 app=1
@@ -251,7 +303,7 @@ case "${1:-}" in
   url) if [[ -n "${2:-}" && ! -d "$2" ]]; then die "not a folder: $2"; fi; start; url "${2:+$(cd "$2" && pwd -P)}"; echo; exit 0 ;;
   --tab) app=0; shift ;;
   --app) shift ;;
-  -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 # Sortable by time. BSD date prints a literal N for %N: use seconds padded to nanosecond width.

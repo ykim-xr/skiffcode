@@ -1544,6 +1544,18 @@ server.on('upgrade', (req, socket) => {
 
 // ------------------------------------------------------------------ CLI (`skiffcode new|claude|list`)
 
+/** A session by exact id, unique id prefix (4+ characters) or exact name. */
+function findSession(ref) {
+  const text = String(ref || '').trim();
+  const all = state.sessions;
+  let found = all.filter(s => s.id === text);
+  if (!found.length && text.length >= 4) found = all.filter(s => s.id.startsWith(text));
+  if (!found.length) found = all.filter(s => s.name === text);
+  if (!found.length) throw new Error(`No session “${text}”. See: skiffcode list`);
+  if (found.length > 1) throw new Error(`Several sessions match “${text}”. Use the id:\n${found.map(s => `  ${s.id.slice(0, 8)}  ${s.name}  ${s.worktreePath}`).join('\n')}`);
+  return found[0];
+}
+
 /** Commands from the `skiffcode` launcher, for scripts and Claude skills. */
 const cli = {
   /** Worktree for <branch> in the repo at <dir> (created if needed) + a Claude session in it. */
@@ -1586,6 +1598,39 @@ const cli = {
     const session = await sessions.create({ kind: 'claude', repoPath: repo.path, worktreePath: wt.path, branch: wt.branch, name, prompt, ...TERM_SIZE });
     if (show) broadcast('open.worktree', { path: wt.path, repo: repo.path, session: session.id });
     return { repo: repo.path, worktree: wt.path, branch: wt.branch, session: { id: session.id, name: session.name } };
+  },
+  /** Stops a session (the conversation stays resumable). */
+  async stop({ session }) {
+    const s = findSession(session);
+    if (sessions.stateOf(s.id) === 'ended') return { id: s.id, name: s.name, stopped: false };
+    await sessions.stop(s.id);
+    return { id: s.id, name: s.name, stopped: true };
+  },
+  /** Restarts a Claude session when it is free (or at once with `now`), or starts an ended one again. */
+  async restart({ session, now, prompt }) {
+    const s = findSession(session);
+    const text = typeof prompt === 'string' && prompt.trim() ? prompt : '';
+    if (s.kind !== 'claude' && text) throw new Error('Only a Claude session takes a prompt');
+    if (sessions.stateOf(s.id) === 'ended') {
+      sessions.setNextPrompt(s.id, text);
+      await sessions.resume(s.id, TERM_SIZE.cols, TERM_SIZE.rows);
+      return { id: s.id, name: s.name, started: true };
+    }
+    if (s.kind !== 'claude') throw new Error('Only a Claude session can restart');
+    const r = await sessions.restartWhenFree(s.id, TERM_SIZE.cols, TERM_SIZE.rows, { now: !!now, prompt: text });
+    return { ...r, id: s.id, name: s.name };
+  },
+  /**
+   * Deletes a session and its saved Claude conversation for good. Without `confirm: true` it only
+   * describes the session, so a caller that forgets the flag deletes nothing.
+   */
+  async delete({ session, confirm }) {
+    const s = findSession(session);
+    if (confirm !== true) return { id: s.id, name: s.name, kind: s.kind, worktree: s.worktreePath, state: sessions.stateOf(s.id), confirm: true };
+    const cid = s.kind === 'claude' ? s.claudeId : null;
+    const { deleted } = await api['sessions.purge']({ id: s.id });
+    console.log(`skiffcode: deleted session ${s.id} “${s.name}” (${s.kind}) in ${s.worktreePath}, Claude conversation ${cid || 'none'}, ${deleted.length} paths`);
+    return { id: s.id, name: s.name, kind: s.kind, deleted: deleted.length };
   },
   /** Repos, worktrees and sessions, for scripts. */
   async list() {

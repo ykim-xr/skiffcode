@@ -2130,6 +2130,108 @@ function startServer() {
     for (const s of w.sessions) await c.call('sessions.forget', { id: s.id });
   });
 
+  await step('CLI: `skiffcode stop|restart <session>` find a session by name, id or id prefix; a busy one restarts when free, or at once with --now; a stopped one starts again', async () => {
+    const cliEnv = { ...process.env, SKIFFCODE_APP: APP, SKIFFCODE_HOME: HOME, SKIFFCODE_PORT: String(PORT), CLAUDE_CONFIG_DIR: CLAUDE_HOME };
+    const run = (...a) => execFileSync(path.join(APP, 'bin', 'skiffcode'), a, { env: cliEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const fails = (...a) => { try { run(...a); } catch (e) { return String(e.stderr); } throw new Error(`skiffcode ${a.join(' ')} should fail`); };
+    const record = id => JSON.parse(fs.readFileSync(path.join(HOME, 'state.json'), 'utf8')).sessions.find(x => x.id === id);
+    const launchesOf = claudeId => calls().filter(x => x.args[0] === '--resume' && x.args[1] === claudeId);
+    // a busy session: the restart waits for the end of the turn, then sends the prompt once
+    const busy = await claudeIn('cli-busy', hold => `WaitFile:${hold},Stop`);
+    await until(async () => (await getSession(busy.id)).state === 'working', 'working');
+    assert.match(run('restart', 'cli-busy', '--prompt', 'after'), /“cli-busy” restarts when it is free \(it is working\)\. Use --now to restart it at once\./);
+    assert.equal(record(busy.id).initialPrompt, 'after');
+    assert.ok(pendingRestart().includes(busy.id));
+    plan('SessionStart,Stop,hang'); // what the restarted Claude runs
+    fs.writeFileSync(busy.hold, '');
+    await until(() => launchesOf(busy.claudeId).length === 1, 'restarted once free', 20_000);
+    assert.deepEqual(launchesOf(busy.claudeId)[0].args.slice(-2), ['--', 'after'], 'the prompt goes after --, with --resume');
+    await until(() => !record(busy.id).initialPrompt, 'prompt sent once');
+    // --now cuts the turn off; the session is named by an id prefix
+    const now = await claudeIn('cli-now', hold => `WaitFile:${hold},Stop`);
+    await until(async () => (await getSession(now.id)).state === 'working', 'working');
+    plan('SessionStart,Stop,hang');
+    assert.match(run('restart', now.id.slice(0, 8), '--now', '--prompt', 'now'), /Restarted “cli-now”/);
+    await until(() => launchesOf(now.claudeId).length === 1, 'restarted at once');
+    assert.deepEqual(launchesOf(now.claudeId)[0].args.slice(-2), ['--', 'now']);
+    assert.ok(!pendingRestart().includes(now.id));
+    await c.call('sessions.forget', { id: now.id });
+    // stop, stop again, start again with a prompt
+    assert.match(run('stop', 'cli-busy'), /^Stopped “cli-busy”/);
+    assert.equal((await getSession(busy.id)).state, 'ended');
+    assert.match(run('stop', 'cli-busy'), /^“cli-busy” is not running/);
+    assert.match(run('restart', 'cli-busy', '--prompt', 'again'), /^Started “cli-busy” again/);
+    await until(() => launchesOf(busy.claudeId).length === 2, 'started again');
+    assert.deepEqual(launchesOf(busy.claudeId)[1].args.slice(-2), ['--', 'again']);
+    assert.notEqual((await getSession(busy.id)).state, 'ended');
+    await c.call('sessions.forget', { id: busy.id });
+    // stopping a session that waits for a restart drops its prompt, so a later resume does not send it
+    const stale = await claudeIn('cli-stale', hold => `WaitFile:${hold},Stop`);
+    await until(async () => (await getSession(stale.id)).state === 'working', 'working');
+    run('restart', 'cli-stale', '--prompt', 'stale');
+    assert.equal(record(stale.id).initialPrompt, 'stale');
+    run('stop', 'cli-stale');
+    await until(() => !record(stale.id).initialPrompt, 'stale prompt dropped');
+    assert.ok(!pendingRestart().includes(stale.id));
+    await c.call('sessions.forget', { id: stale.id });
+    // same name twice, an unknown name, a shell
+    plan('SessionStart,hang');
+    const d1 = await c.call('sessions.create', { kind: 'claude', worktreePath: wt, name: 'cli-dup', cols: 80, rows: 24 });
+    const d2 = await c.call('sessions.create', { kind: 'claude', worktreePath: wt, name: 'cli-dup', cols: 80, rows: 24 });
+    const err = fails('stop', 'cli-dup');
+    assert.ok(err.includes(d1.id.slice(0, 8)) && err.includes(d2.id.slice(0, 8)) && /use the id/i.test(err), err);
+    assert.notEqual((await getSession(d1.id)).state, 'ended', 'nothing was stopped');
+    assert.match(run('stop', d1.id.slice(0, 8)), /Stopped “cli-dup”/);
+    assert.match(fails('restart', 'no-such-session'), /No session “no-such-session”\. See: skiffcode list/);
+    assert.match(fails('stop', d1.id.slice(0, 3)), /No session/, 'a prefix needs 4 characters');
+    const shell = await c.call('sessions.create', { kind: 'shell', worktreePath: wt, cols: 80, rows: 24 });
+    assert.match(fails('restart', shell.id, '--prompt', 'x'), /Only a Claude session takes a prompt/);
+    assert.match(fails('restart', shell.id), /Only a Claude session can restart/);
+    assert.match(run('stop', shell.id), /^Stopped /);
+    assert.match(run('list'), new RegExp(`claude  cli-dup  \\(ended\\)  ${d1.id.slice(0, 8)}`), 'list shows the short id');
+    for (const x of [d1, d2, shell]) await c.call('sessions.forget', { id: x.id });
+  });
+
+  await step('CLI: `skiffcode delete <session>` deletes a session and its conversation only with --yes when there is no terminal', async () => {
+    const cliEnv = { ...process.env, SKIFFCODE_APP: APP, SKIFFCODE_HOME: HOME, SKIFFCODE_PORT: String(PORT), CLAUDE_CONFIG_DIR: CLAUDE_HOME };
+    const run = (...a) => execFileSync(path.join(APP, 'bin', 'skiffcode'), a, { env: cliEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const fails = (...a) => { try { run(...a); } catch (e) { return String(e.stderr); } throw new Error(`skiffcode ${a.join(' ')} should fail`); };
+    const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+    const { encode } = require('../server/history');
+    const proj = path.join(CLAUDE_HOME, 'projects', encode(wt));
+    fs.mkdirSync(proj, { recursive: true });
+    plan('SessionStart,hang');
+    const s = await c.call('sessions.create', { kind: 'claude', worktreePath: wt, name: 'cli-delete', cols: 80, rows: 24 });
+    const cid = (await getSession(s.id)).claudeId;
+    const transcript = path.join(proj, `${cid}.jsonl`);
+    fs.writeFileSync(transcript, JSON.stringify({ type: 'user', cwd: wt, message: { role: 'user', content: 'secret plan' } }) + '\n');
+    fs.writeFileSync(path.join(CLAUDE_HOME, 'history.jsonl'), [JSON.stringify({ display: 'secret plan', sessionId: cid }), JSON.stringify({ display: 'keep me', sessionId: 'other' })].join('\n') + '\n');
+    const pidFile = path.join(HOME, 'pty', `${s.id}.sock.pid`);
+    await until(() => fs.existsSync(pidFile), 'host up');
+    const hostPid = Number(fs.readFileSync(pidFile, 'utf8').trim().split(/\s+/)[0]);
+    // no terminal and no --yes: nothing goes
+    assert.match(fails('delete', 'cli-delete'), /add --yes to delete “cli-delete” and its conversation without asking/);
+    assert.ok(await getSession(s.id), 'the session stays');
+    assert.ok(alive(hostPid), 'its terminal host still runs');
+    assert.ok(fs.existsSync(transcript), 'its conversation stays');
+    // the API without confirm only describes it
+    const res = await (await fetch(`http://127.0.0.1:${PORT}/api/cli`, { method: 'POST', headers: { 'x-skiffcode-token': token, 'content-type': 'application/json' }, body: JSON.stringify({ cmd: 'delete', args: { session: s.id } }) })).json();
+    assert.equal(res.result.confirm, true);
+    assert.equal(res.result.kind, 'claude');
+    assert.ok(await getSession(s.id) && fs.existsSync(transcript), 'nothing deleted without confirm');
+    // --yes with an id prefix
+    assert.match(run('delete', s.id.slice(0, 8), '--yes'), /^Deleted “cli-delete” and its conversation/);
+    assert.ok(!(await getSession(s.id)), 'the session is gone');
+    assert.ok(!fs.existsSync(transcript), 'the transcript is gone');
+    assert.deepEqual(fs.readFileSync(path.join(CLAUDE_HOME, 'history.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l).display), ['keep me']);
+    await until(() => server.out.includes(`deleted session ${s.id}`) && server.out.includes(cid), 'the delete is logged with the conversation id');
+    // a shell has no conversation
+    const shell = await c.call('sessions.create', { kind: 'shell', worktreePath: wt, name: 'cli-delete-shell', cols: 80, rows: 24 });
+    assert.match(run('delete', 'cli-delete-shell', '--yes'), /^Deleted “cli-delete-shell”\n$/);
+    assert.ok(!(await getSession(shell.id)));
+    assert.match(fails('delete'), /usage: skiffcode delete <session> \[--yes\]/);
+  });
+
   await step('CLI: `skiffcode status` reports the running test server, and "not running" for a home with no server', async () => {
     const empty = path.join(tmp, 'h-status');
     fs.mkdirSync(empty);
