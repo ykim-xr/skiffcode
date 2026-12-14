@@ -1086,6 +1086,21 @@ function startServer() {
     await c.call('sessions.forget', { id: b.id });
   });
 
+  await step('the clock jumps back: a hook report dated before your last action still counts', async () => {
+    plan('SessionStart,UserPromptSubmit,hang');
+    const s = await c.call('sessions.create', { kind: 'claude', worktreePath: wt, cols: 80, rows: 24 });
+    const stateOf = async () => (await c.call('hello')).sessions.find(x => x.id === s.id).state;
+    await until(async () => (await stateOf()) === 'working', 'working');
+    // what hook.sh does for Stop, on a clock one minute behind
+    const f = path.join(HOME, 'status', `${s.id}.json`);
+    fs.writeFileSync(`${f}.late.tmp`, '{"state":"idle"}\n');
+    const past = new Date(Date.now() - 60e3);
+    fs.utimesSync(`${f}.late.tmp`, past, past);
+    fs.renameSync(`${f}.late.tmp`, f);
+    await until(async () => (await stateOf()) === 'idle', 'the late-dated Stop counts', 3000);
+    await c.call('sessions.forget', { id: s.id });
+  });
+
   await step('a question with two parts stays a question after the first answer', async () => {
     const stateOf = async id => ((await c.call('hello')).sessions.find(x => x.id === id) || {}).state;
     plan('SessionStart,Input,UserPromptSubmit,PreToolUse:AskUserQuestion,WaitKey,WaitKey,PostToolUse:AskUserQuestion,Stop,hang');

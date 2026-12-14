@@ -58,7 +58,7 @@ class Sessions extends EventEmitter {
     }
     // Picking up states from before the restart: nothing new happened, so nothing turns unread.
     this.poll();
-    for (const s of state.sessions) this.readStatus(s.id, true);
+    for (const s of state.sessions) this.readStatus(s.id);
     this.starting = false;
     // readPeers must run after readStatus: its name fallback skips ended sessions
     this.pruneLinks();
@@ -455,7 +455,7 @@ class Sessions extends EventEmitter {
         this.setState(s.id, 'ended', true);
       } else if (alive && cur === 'ended') {
         this.setState(s.id, s.kind === 'shell' ? 'running' : 'idle', true);
-        this.readStatus(s.id, true);
+        this.readStatus(s.id);
       }
     }
   }
@@ -464,23 +464,25 @@ class Sessions extends EventEmitter {
     fs.rmSync(path.join(this.statusDir, `${id}.json`), { force: true });
   }
 
-  readStatus(id, ignoreAge) {
+  /**
+   * Takes over the state in a session's status file. The file's date is not compared with anything: the clock can
+   * jump back (WSL), and a dropped report leaves the session stuck. So a state set here while Claude runs must also
+   * go into the file (writeStatus) or remove it (launch), or an older report in it would win.
+   */
+  readStatus(id) {
     const s = this.state.session(id);
     const l = this.live.get(id);
     if (!s || !l || s.kind !== 'claude' || !hostAlive(this.sock(id))) return;
     if (!s.prompted && fs.existsSync(path.join(this.statusDir, `${id}.prompted`))) {
       this.state.update(d => { const x = d.sessions.find(y => y.id === id); if (x) x.prompted = true; });
     }
-    let st, mtime;
+    let st;
     try {
-      const f = path.join(this.statusDir, `${id}.json`);
-      mtime = fs.statSync(f).mtimeMs;
-      st = JSON.parse(fs.readFileSync(f, 'utf8')).state;
+      st = JSON.parse(fs.readFileSync(path.join(this.statusDir, `${id}.json`), 'utf8')).state;
     } catch {
       return;
     }
     if (!HOOK_STATES.has(st)) return;
-    if (!ignoreAge && mtime + 50 < l.localAt) return;
     this.setState(id, st, false);
   }
 
@@ -824,7 +826,7 @@ class Sessions extends EventEmitter {
       if (x.state !== 'running') continue;
       if (state === 'ended' || (state === 'idle' && !x.background)) {
         x.state = state === 'ended' ? 'stopped' : 'done';
-        x.endedAt = Date.now();
+        x.endedAt = Math.max(Date.now(), x.startedAt); // the clock can jump back
         changed = true;
       }
     }
@@ -875,7 +877,7 @@ const AGENT_TOOLS = new Set(['Agent', 'Task']);
 /** Apply one hook event to a session's subagent list. Returns true when it changed. */
 function applyAgentEvent(list, ev, at) {
   const e = ev.hook_event_name;
-  const done = (x, how = 'done') => { x.state = how; x.endedAt = at; return true; };
+  const done = (x, how = 'done') => { x.state = how; x.endedAt = Math.max(at, x.startedAt); return true; };
   // Claude lists the subagents still running in the background: any other background one has ended,
   // also one stopped without a SubagentStop.
   let swept = false;
