@@ -421,10 +421,13 @@ async function addWorktree(repo, target, spec) {
   if (spec.newBranch) await git(repo, ['worktree', 'add', ...(spec.track ? ['--track'] : ['--no-track']), '-b', spec.newBranch, target, safeRef(spec.base)], { timeout: HOOK_TIMEOUT });
   else await git(repo, ['worktree', 'add', target, safeRef(spec.branch)], { timeout: HOOK_TIMEOUT });
 }
+/** force: the number of --force flags. With 0 git refuses when files would be lost, and untracked ones count whatever the user's config says. */
 async function removeWorktree(repo, target, force) {
   const args = ['worktree', 'remove'];
   for (let i = 0; i < force; i++) args.push('--force');
-  await git(repo, [...args, target]);
+  // No time limit for the plain form: it has no fallback, and git killed halfway leaves half a folder.
+  if (!force) await git(repo, ['-c', 'status.showUntrackedFiles=all', ...args, target], { timeout: 0 });
+  else await git(repo, [...args, target]);
 }
 async function pruneWorktrees(repo) {
   await git(repo, ['worktree', 'prune']).catch(() => undefined);

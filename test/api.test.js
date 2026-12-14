@@ -2348,6 +2348,321 @@ function startServer() {
     await c.call('sessions.forget', { id: q.id });
   });
 
+  // ---- `skiffcode delete --worktree`: a repo with a remote, `ign/` ignored, main pushed
+  const G = 'git -c user.email=t@t -c user.name=t';
+  const wtRepo = name => {
+    const dir = path.join(tmp, 'code', name);
+    fs.mkdirSync(dir);
+    sh(`git init -q --bare -b main ../${name}.git && git init -q -b main && echo ign/ > .gitignore && echo a > a && git add . && ${G} commit -qm init && git remote add origin ${dir}.git && git push -q origin main`, dir);
+    return dir;
+  };
+  const addWt = (dir, branch, script = ':') => {
+    const p = path.join(`${dir}.worktrees`, branch);
+    sh(`git worktree add -q -b ${branch} ${p} main`, dir);
+    sh(script, p);
+    return p;
+  };
+  // Not spawnSync: it would keep this process from answering the server's ping, and each launcher start waits for that
+  const deleteWt = (args, env = {}, cwd = tmp) => new Promise(done => {
+    const p = spawn(path.join(APP, 'bin', 'skiffcode'), ['delete', ...args], { cwd, env: { ...process.env, SKIFFCODE_APP: APP, SKIFFCODE_HOME: HOME, SKIFFCODE_PORT: String(PORT), CLAUDE_CONFIG_DIR: CLAUDE_HOME, SKIFFCODE_SESSION_ID: '', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    p.stdout.setEncoding('utf8').on('data', d => { out += d; });
+    p.stderr.setEncoding('utf8').on('data', d => { err += d; });
+    p.on('close', code => done({ code, out, err, json: args.includes('--json') ? JSON.parse(out) : null }));
+  });
+  const branchSha = (dir, b) => sh(`git rev-parse --verify -q refs/heads/${b} || true`, dir).trim();
+  const listedWt = (dir, p) => sh('git worktree list --porcelain', dir).split('\n').includes(`worktree ${p}`);
+  const stateFile = () => JSON.parse(fs.readFileSync(path.join(HOME, 'state.json'), 'utf8'));
+  /** A session in a worktree made with git above: a hello lists it first. */
+  const sessionAt = async (p, kind, name) => {
+    await c.call('hello');
+    return c.call('sessions.create', { kind, worktreePath: p, name, cols: 80, rows: 24 });
+  };
+  const claudeAt = async (p, name, steps) => {
+    plan(`SessionStart,${steps}`);
+    const s = await sessionAt(p, 'claude', name);
+    await until(async () => (await getSession(s.id)).state !== 'starting', 'started');
+    return s;
+  };
+  /** A saved conversation of folder p, last written an hour ago unless `fresh`. */
+  const converse = (p, id, fresh) => {
+    const proj = path.join(CLAUDE_HOME, 'projects', require('../server/history').encode(p));
+    fs.mkdirSync(proj, { recursive: true });
+    const f = path.join(proj, `${id}.jsonl`);
+    fs.writeFileSync(f, JSON.stringify({ type: 'user', cwd: p, message: { role: 'user', content: 'hi' } }) + '\n');
+    const hourAgo = new Date(Date.now() - 3600e3);
+    if (!fresh) fs.utimesSync(f, hourAgo, hourAgo);
+    return f;
+  };
+  /** Claude's own note that process `pid` runs conversation `id`. */
+  const registerClaude = (pid, id) => {
+    const f = path.join(CLAUDE_HOME, 'sessions', `${pid}.json`);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, JSON.stringify({ pid, sessionId: id, updatedAt: Date.now() }));
+    return f;
+  };
+
+  await step('CLI: `skiffcode delete --worktree` describes without --yes, removes with it; --branch and --conversations take those along', async () => {
+    const dir = wtRepo('cwt');
+    await c.call('repos.add', { path: dir });
+    const p = addWt(dir, 'plain');
+    const d = await deleteWt(['--worktree', 'plain']);
+    assert.deepEqual([d.code, d.err], [0, '']);
+    assert.equal(d.out, `Worktree  ${p}  (branch plain)\nclean, 0 sessions, merged into main (ancestor)\nRun again with --yes to remove it. Add --branch to delete the branch too.\n`);
+    assert.ok(fs.existsSync(path.join(p, 'a')) && listedWt(dir, p), 'describing removes nothing');
+    // the API: only confirm === true removes
+    for (const confirm of [undefined, 'true', 1]) {
+      const res = await (await fetch(`http://127.0.0.1:${PORT}/api/cli`, { method: 'POST', headers: { 'x-skiffcode-token': token, 'content-type': 'application/json' }, body: JSON.stringify({ cmd: 'deleteWorktree', args: { target: p, branch: true, conversations: true, confirm } }) })).json();
+      assert.deepEqual([res.result.worktree, res.result.removed, res.result.blockers], [p, false, []]);
+      assert.ok(fs.existsSync(p) && branchSha(dir, 'plain'), `nothing removed with confirm ${confirm}`);
+    }
+    assert.equal((await deleteWt(['--worktree', 'plain', '--yes'])).out, `Removed worktree ${p}\nKept branch plain\n`);
+    assert.ok(!fs.existsSync(p) && !listedWt(dir, p) && branchSha(dir, 'plain'));
+
+    // all of it: an idle session, its conversation, 22 ignored names, a commit that is merged but not pushed
+    const f = addWt(dir, 'full', `echo f > f && git add f && ${G} commit -qm f && mkdir ign && echo x > ign/x && for i in $(seq 21); do mkdir d$i && cp .gitignore d$i/ && mkdir d$i/ign && echo x > d$i/ign/x; done && git add d* && ${G} commit -qm d`);
+    sh('git merge -q full', dir);
+    await c.call('layout.save', { root: (await c.call('worktrees.list', { repo: dir })).worktrees.find(w => w.path === f).path, layout: { tabs: [] } });
+    await until(() => (stateFile().layouts || {})[f], 'layout saved');
+    const s = await claudeAt(f, 'cwt-idle', 'UserPromptSubmit,Stop,hang');
+    const cid = (await getSession(s.id)).claudeId;
+    const own = converse(f, cid, true);
+    const old = converse(f, 'c0c0c0c0-0000-4000-8000-000000000001');
+    const childPid = Number(fs.readFileSync(path.join(HOME, 'pty', `${s.id}.sock.pid`), 'utf8').trim().split(/\s+/)[1]);
+    const reg = registerClaude(childPid, cid);
+    await idleLongEnough(s);
+    const full = await deleteWt(['--worktree', 'full', '--branch', '--conversations']);
+    assert.equal(full.code, 0, full.err);
+    assert.match(full.out, /^clean, 1 session, merged into main \(ancestor\)\n2 commits not on any remote\n  claude  cwt-idle  \(idle\)  \w{8}\n2 saved conversations \(deleted too\)\n22 git-ignored files or folders in it, deleted with the folder: .*, and 2 more\nRun again with --yes to remove it\.\n$/m);
+    assert.equal((await getSession(s.id)).state, 'idle', 'still running');
+    const sha = branchSha(dir, 'full');
+    const r = await deleteWt(['--worktree', f, '--branch', '--conversations', '--yes', '--json']);
+    fs.rmSync(reg);
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual([r.json.worktree, r.json.branch, r.json.branchResult, r.json.sha, r.json.removed, r.json.ignoredTotal, r.json.ignored.length, r.json.blockers, r.json.errors], [f, 'full', 'deleted', sha, true, 22, 20, [], []]);
+    assert.deepEqual(r.json.sessionsStopped, [{ id: s.id, name: 'cwt-idle' }]);
+    assert.deepEqual([...r.json.conversationsDeleted].sort(), [cid, 'c0c0c0c0-0000-4000-8000-000000000001'].sort());
+    assert.ok(!fs.existsSync(f) && !branchSha(dir, 'full') && !fs.existsSync(own) && !fs.existsSync(old));
+    assert.ok(!(await getSession(s.id)) && !stateFile().layouts[f], 'its SkiffCode state is gone');
+    const logged = await until(() => server.out.split('\n').find(l => l.includes(`CLI removed worktree ${f}`)), 'logged');
+    for (const x of ['branch full', sha, s.id, cid]) assert.ok(logged.includes(x), `${x} in: ${logged}`);
+
+    // conversations stay by default
+    const k = addWt(dir, 'keepconv');
+    const kept = converse(k, 'c0c0c0c0-0000-4000-8000-000000000002', true);
+    assert.equal((await deleteWt(['--worktree', 'keepconv', '--branch', '--yes'])).out, `Removed worktree ${k}\nDeleted branch keepconv (was ${branchSha(dir, 'main').slice(0, 7)})\nKept 1 conversation\n`);
+    assert.ok(fs.existsSync(kept));
+    await c.call('repos.remove', { path: dir });
+  });
+
+  await step('CLI: `skiffcode delete --worktree` refuses, and changes nothing, when anything could be lost', async () => {
+    const dir = wtRepo('cwt2');
+    await c.call('repos.add', { path: dir });
+    const commit = `echo n > n && git add n && ${G} commit -qm n`;
+    const C = 'c0c0c0c0-0000-4000-8000-00000000000';
+    const box = path.join(tmp, 'plainbox');
+    fs.mkdirSync(box);
+    await c.call('repos.add', { path: box });
+    // [name, what makes it so (returns a target other than the branch), the only blocker, flags, environment]
+    const cases = [
+      ['mainwt', () => dir, /main checkout/],
+      ['folder', () => box, /plain folder/],
+      ['own', async p => { const s = await sessionAt(p, 'shell'); return { env: { SKIFFCODE_SESSION_ID: s.id } }; }, /calling session/, ['--now']],
+      ['locked', p => void sh(`git worktree lock ${p}`, dir), /locked/],
+      ['dirty', p => { sh('git config status.showUntrackedFiles no', dir); fs.writeFileSync(path.join(p, 'new.txt'), 'x'); }, /^1 uncommitted or untracked file$/],
+      ['unreadable', p => fs.writeFileSync(path.join(dir, '.git', 'worktrees', 'unreadable', 'index'), 'bad'), /git status could not be read/],
+      ['nogitfile', () => {
+        // in an ignored folder of the repo, git would answer for the repo around it
+        const q = path.join(dir, 'ign', 'lost');
+        sh(`git worktree add -q -b lost ${q} main && echo work > ${q}/work`, dir);
+        fs.rmSync(path.join(q, '.git'));
+        return { target: q };
+      }, /git status could not be read: the folder is not this worktree/],
+      ['hiddenedit', p => void sh('git update-index --assume-unchanged a && echo edit > a', p), /git ignores edits in 1 file /],
+      ['submodule', p => void sh(`git -c protocol.file.allow=always submodule --quiet add ${dir}.git lib && ${G} commit -qm sub`, p), /submodules/],
+      ['nested', p => void sh('mkdir ign && git worktree add -q -b inner ign/inner main', p), /inside it: .*ign\/inner$/],
+      ['detached', p => { sh(`git checkout -q --detach && ${commit}`, p); return { target: p }; }, /^its commit [0-9a-f]{40} is on no branch, remote branch or tag$/],
+      ['busy', async p => { const s = await claudeAt(p, 'cwt-busy', 'UserPromptSubmit,Spin:600'); await until(async () => (await getSession(s.id)).state === 'working', 'working'); }, /“cwt-busy” is busy \(it is working\)\. Use --now/],
+      ['unmerged', p => void sh(commit, p), /^branch unmerged \([0-9a-f]{40}\) is not proven merged/, ['--branch']],
+      ['pushed', p => void sh(`${commit} && git push -q -u origin pushed`, p), /^branch pushed \([0-9a-f]{40}\) is not proven merged/, ['--branch']],
+      ['shabase', async () => {
+        // a base that is only a commit id: the branch is all that keeps it
+        sh('git worktree remove ../cwt2.worktrees/shabase && git branch -D shabase', dir);
+        const sha = sh(`${G} commit-tree -p main -m loose main^{tree}`, dir).trim();
+        await c.call('worktrees.create', { repo: dir, newBranch: 'shabase', base: sha, startClaude: false });
+      }, /^branch shabase \([0-9a-f]{40}\) is not proven merged/, ['--branch']],
+      ['nobranch', p => { sh('git checkout -q --detach', p); return { target: p }; }, /no branch to delete/, ['--branch']],
+      ['convactive', p => void converse(p, `${C}3`, true), /^conversation \S+ can’t be deleted: it was used in the last two minutes/, ['--conversations', '--now']],
+      ['convlive', p => { converse(p, `${C}4`); registerClaude(process.pid, `${C}4`); }, /^conversation \S+ can’t be deleted: Claude runs it outside SkiffCode/, ['--conversations', '--now']],
+    ];
+    const proj = path.join(CLAUDE_HOME, 'projects');
+    const all = p => fs.readdirSync(p, { recursive: true }).sort();
+    for (const [name, make, why, flags = [], envs] of cases) {
+      const p = addWt(dir, name);
+      const made = await make(p);
+      const target = typeof made === 'string' ? made : (made && made.target) || name;
+      const snap = async () => ({
+        files: [all(p), all(dir), all(box), all(proj)], refs: sh('git for-each-ref && git worktree list --porcelain', dir),
+        sessions: (await c.call('hello')).sessions.map(s => [s.id, s.state]),
+      });
+      const before = await snap();
+      for (const yes of [[], ['--yes']]) {
+        const r = await deleteWt(['--worktree', target, ...flags, ...yes, '--json'], made && made.env);
+        assert.equal(r.code, 1, `${name}: refused`);
+        assert.equal(r.json.blockers.length, 1, `${name}: ${r.json.blockers}`);
+        assert.match(r.json.blockers[0], why, name);
+        assert.deepEqual([r.json.removed, r.json.sessionsStopped, r.json.errors], [false, [], []], name);
+        assert.deepEqual(await snap(), before, `${name}: everything is still there`);
+      }
+      if (name === 'dirty') sh('git config --unset status.showUntrackedFiles', dir);
+    }
+    fs.rmSync(path.join(CLAUDE_HOME, 'sessions', `${process.pid}.json`));
+    // the reasons as text
+    const t = await deleteWt(['--worktree', 'locked', '--yes']);
+    assert.deepEqual([t.code, t.out], [1, '']);
+    assert.match(t.err, /^skiffcode: the worktree was not removed:\n  - it is locked/);
+    // --now takes a busy session along
+    const busy = path.join(`${dir}.worktrees`, 'busy');
+    assert.equal((await deleteWt(['--worktree', 'busy', '--now', '--yes'])).out, `Removed worktree ${busy}\nKept branch busy\nStopped “cwt-busy”\n`);
+    assert.ok(!fs.existsSync(busy));
+    assert.ok(!(await c.call('hello')).sessions.some(s => s.name === 'cwt-busy'));
+    for (const x of [dir, box]) await c.call('repos.remove', { path: x });
+  });
+
+  await step('CLI: `skiffcode delete --worktree` finds one worktree by folder or branch; a missing one goes without pruning another', async () => {
+    const dir = wtRepo('cwt3');
+    const twin = wtRepo('cwt3b');
+    const broken = wtRepo('cwt3c');
+    for (const x of [dir, twin, broken]) await c.call('repos.add', { path: x });
+    fs.renameSync(path.join(broken, '.git'), path.join(broken, 'git-away')); // a repo git can't list breaks no lookup
+    const a = addWt(dir, 'same'), b = addWt(twin, 'same');
+    const two = await deleteWt(['--worktree', 'same', '--yes', '--json']);
+    assert.equal(two.code, 1);
+    assert.ok(two.json.blockers[0].includes(a) && two.json.blockers[0].includes(b), two.json.blockers[0]);
+    assert.ok(fs.existsSync(a) && fs.existsSync(b));
+    fs.mkdirSync(path.join(a, 'sub'));
+    for (const t of [path.join(a, 'sub'), 'no-such-branch', tmp]) assert.match((await deleteWt(['--worktree', t, '--yes'])).err, /No worktree “/, t);
+    // a relative path, from a folder the server does not run in
+    const rel = await deleteWt(['--worktree', '../cwt3.worktrees/same', '--json'], {}, dir);
+    assert.equal(rel.json.worktree, a);
+    const gone = addWt(dir, 'gone'), away = addWt(dir, 'away');
+    for (const x of [gone, away]) fs.renameSync(x, `${x}-moved`);
+    const r = await deleteWt(['--worktree', gone, '--yes']);
+    assert.deepEqual([r.code, r.out], [0, `Removed worktree ${gone}\nKept branch gone\n`]);
+    assert.ok(!listedWt(dir, gone));
+    assert.ok(listedWt(dir, away), 'the other missing worktree is still registered');
+    // usage
+    for (const [args, re] of [
+      [['x', '--worktree', 'same'], /not both/], [['x', '--branch'], /need --worktree/], [['x', '--conversations'], /need --worktree/],
+      [['--worktree'], /needs a folder or a branch/], [['--worktree', '--yes'], /needs a folder or a branch/], [['--worktree='], /needs a folder or a branch/],
+      [['--worktree', 'a', '--worktree', 'b'], /only one/],
+    ]) {
+      const u = await deleteWt(args);
+      assert.deepEqual([u.code, u.out], [1, ''], args.join(' '));
+      assert.match(u.err, re);
+    }
+    assert.match((await deleteWt(['--help'])).out, /delete --worktree <path\|branch>[\s\S]*skiffcode version\n\n$/);
+    for (const x of [dir, twin, broken]) await c.call('repos.remove', { path: x });
+  });
+
+  await step('CLI: `skiffcode delete --worktree`: what changes after the check is never lost, and a half-done removal says so', async () => {
+    const dir = wtRepo('cwt4');
+    await c.call('repos.add', { path: dir });
+    sh('git config status.showUntrackedFiles no', dir);
+    // a session that leaves a file when it is stopped
+    const leaver = path.join(tmp, 'leaver.sh');
+    fs.writeFileSync(leaver, '#!/bin/bash\ntrap "echo bye > left.txt; exit 0" HUP\n: > "$FAKE_LOG.leaver"\nwhile :; do sleep 0.1; done\n', { mode: 0o755 });
+    const l = addWt(dir, 'leaver');
+    await c.call('settings.set', { values: { claudeCommand: leaver } });
+    const s = await sessionAt(l, 'claude', 'cwt-leaver');
+    await until(() => fs.existsSync(`${process.env.FAKE_LOG}.leaver`), 'trap set');
+    await c.call('settings.set', { values: { claudeCommand: path.join(__dirname, 'fake-claude.js') } });
+    const r1 = await deleteWt(['--worktree', 'leaver', '--branch', '--now', '--yes', '--json']);
+    assert.equal(r1.code, 1);
+    assert.deepEqual([r1.json.blockers, r1.json.errors, r1.json.removed], [['1 uncommitted or untracked file'], [], false]);
+    assert.deepEqual(r1.json.sessionsStopped, [{ id: s.id, name: 'cwt-leaver' }]);
+    assert.equal(fs.readFileSync(path.join(l, 'left.txt'), 'utf8'), 'bye\n');
+    assert.ok(branchSha(dir, 'leaver'));
+    assert.equal((await getSession(s.id)).state, 'ended', 'stopped, but still listed');
+    // our session's conversation, run by a second Claude outside SkiffCode: seen once ours is stopped
+    const o = addWt(dir, 'outside');
+    const so = await claudeAt(o, 'cwt-outside', 'hang');
+    const oid = (await getSession(so.id)).claudeId;
+    const talk = converse(o, oid);
+    const reg = registerClaude(process.pid, oid);
+    const r2 = await deleteWt(['--worktree', 'outside', '--conversations', '--now', '--yes', '--json']);
+    fs.rmSync(reg);
+    assert.equal(r2.code, 1);
+    assert.match(r2.json.blockers.join(), /^conversation \S+ can’t be deleted: Claude runs it outside SkiffCode$/);
+    assert.ok(fs.existsSync(o) && fs.existsSync(talk) && (await getSession(so.id)));
+
+    // a git that runs a script just before `worktree remove`: the moment after the last check
+    const real = sh('command -v git', tmp).trim();
+    const bin = path.join(tmp, 'latebin'), late = path.join(tmp, 'late.sh');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" worktree remove "*) if [ -f "${late}" ]; then (. "${late}"); fi ;; esac\nexec "${real}" "$@"\n`, { mode: 0o755 });
+    const restart = async () => {
+      server.kill('SIGTERM');
+      await until(() => server.exitCode !== null || server.signalCode !== null, 'server stopped');
+      await startServer();
+      c = await new Client(PORT, token).connect();
+      await c.call('hello');
+    };
+    const oldPath = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
+    try {
+      await restart();
+      const p = addWt(dir, 'late');
+      const sl = await claudeAt(p, 'cwt-late', 'hang');
+      const conv = converse(p, 'c0c0c0c0-0000-4000-8000-000000000005');
+      fs.writeFileSync(late, `echo precious > "${p}/late.txt"\n`);
+      const r = await deleteWt(['--worktree', 'late', '--branch', '--conversations', '--now', '--yes', '--json']);
+      assert.equal(r.code, 1);
+      assert.deepEqual([r.json.blockers, r.json.removed, r.json.branchResult, r.json.conversationsDeleted], [[], false, 'kept', []]);
+      assert.match(r.json.errors.join(), /^git did not remove the worktree: .*contains modified or untracked files/);
+      assert.equal(fs.readFileSync(path.join(p, 'late.txt'), 'utf8'), 'precious\n');
+      assert.ok(fs.existsSync(path.join(p, 'a')) && listedWt(dir, p) && branchSha(dir, 'late') && fs.existsSync(conv) && (await getSession(sl.id)));
+      // the branch moves and the conversation is used meanwhile: the worktree goes, they stay
+      const m = addWt(dir, 'moved');
+      const touched = converse(m, 'c0c0c0c0-0000-4000-8000-000000000007');
+      fs.writeFileSync(late, `touch "${touched}"\ncd "${dir}" && "${real}" update-ref refs/heads/moved $(${G} commit-tree -p main -m late 'main^{tree}')\n`);
+      const r3 = await deleteWt(['--worktree', 'moved', '--branch', '--conversations', '--yes', '--json']);
+      assert.deepEqual([r3.code, r3.json.removed, r3.json.branchResult], [1, true, 'kept']);
+      assert.match(r3.json.errors[0], /^branch moved was kept: it changed after the check/);
+      assert.match(r3.json.errors[1], /^conversation \S+ was kept: it was used in the last two minutes/);
+      assert.ok(!fs.existsSync(m) && branchSha(dir, 'moved') && fs.existsSync(touched));
+    } finally {
+      process.env.PATH = oldPath;
+      fs.rmSync(late, { force: true });
+      await restart();
+    }
+
+    // after the removal, a branch and a conversation that can't be deleted are reported
+    const q = addWt(dir, 'stuck');
+    const id = 'c0c0c0c0-0000-4000-8000-000000000006';
+    const sub = path.join(path.dirname(converse(q, id)), id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, 'x'), 'x');
+    for (const f of [path.join(sub, 'x'), sub]) fs.utimesSync(f, new Date(Date.now() - 3600e3), new Date(Date.now() - 3600e3));
+    fs.chmodSync(sub, 0o555);
+    const lock = path.join(dir, '.git', 'refs', 'heads', 'stuck.lock');
+    fs.writeFileSync(lock, '');
+    const r4 = await deleteWt(['--worktree', 'stuck', '--branch', '--conversations', '--yes']);
+    fs.chmodSync(sub, 0o755);
+    fs.rmSync(lock);
+    assert.equal(r4.code, 1);
+    assert.equal(r4.out, `Removed worktree ${q}\nKept branch stuck\nKept 1 conversation\n`);
+    assert.match(r4.err, /the worktree is removed, but not everything went as asked:\n  - branch stuck was kept: [\s\S]*\n  - conversation \S+ was not deleted completely: /);
+    // a file git can't delete: git has dropped the worktree by then, so the rest is kept
+    const h = addWt(dir, 'half', 'mkdir -p ign/ro && echo x > ign/ro/x && chmod 555 ign/ro');
+    const r5 = await deleteWt(['--worktree', 'half', '--branch', '--yes', '--json']);
+    fs.chmodSync(path.join(h, 'ign', 'ro'), 0o755);
+    assert.deepEqual([r5.code, r5.json.removed, r5.json.branchResult], [1, false, 'kept']);
+    assert.match(r5.json.errors.join(), /^git dropped the worktree but could not delete all of /);
+    assert.ok(branchSha(dir, 'half'));
+    await c.call('repos.remove', { path: dir });
+  });
+
   await step('CLI: `skiffcode status` reports the running test server, and "not running" for a home with no server', async () => {
     const empty = path.join(tmp, 'h-status');
     fs.mkdirSync(empty);

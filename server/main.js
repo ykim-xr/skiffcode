@@ -247,6 +247,17 @@ function forgetRoots(repoPath, wts) {
   return roots;
 }
 
+/** A worktree is gone: its folder no longer grants file access, and its saved layout, base and place in the order go. */
+function forgetWorktree(repoPath, p) {
+  knownRoots.delete(p);
+  state.update(d => {
+    delete d.worktrees[p];
+    if (d.layouts) delete d.layouts[p];
+    const rec = d.repos.find(x => x.path === repoPath);
+    if (rec && rec.worktreeOrder) rec.worktreeOrder = rec.worktreeOrder.filter(x => x !== p);
+  });
+}
+
 function rootOf(p) {
   const r = realpath(p);
   if (knownRoots.has(r)) return r;
@@ -716,13 +727,7 @@ const api = {
       }
     }
     if (fs.existsSync(p) && safeToDelete(p)) fs.rmSync(p, { recursive: true, force: true });
-    knownRoots.delete(p);
-    state.update(d => {
-      delete d.worktrees[p];
-      if (d.layouts) delete d.layouts[p];
-      const rec = d.repos.find(x => x.path === repo);
-      if (rec && rec.worktreeOrder) rec.worktreeOrder = rec.worktreeOrder.filter(x => x !== p);
-    });
+    forgetWorktree(repo, p);
     let branchResult = 'kept';
     let branchError;
     let merged;
@@ -1580,6 +1585,139 @@ function cliBusy(s, now, verb) {
   return reason && `“${s.name}” is busy (${reason}). Use --now to ${verb} it anyway.`;
 }
 
+// ---- `skiffcode delete --worktree`: no dialog and no undo, so a check that can't be made blocks the removal.
+
+/** Surely not there. A path that can't be looked at (no permission, an I/O error) counts as there. */
+function isMissing(p) {
+  try { fs.lstatSync(p); return false; } catch (e) { return e.code === 'ENOENT' || e.code === 'ENOTDIR'; }
+}
+
+const sessionsAt = p => state.sessions.filter(s => realpath(s.worktreePath) === realpath(p));
+const claudeIdOf = s => (s.kind === 'claude' && typeof s.claudeId === 'string' ? s.claudeId.toLowerCase() : null);
+
+/** The one worktree that `target` (a branch name or a path) or `dir` (the launcher's absolute form of it) names, in registered repos only. */
+async function findWorktree(target, dir) {
+  if (typeof target !== 'string' || !target) throw new Error('Name a worktree: its folder or its branch');
+  const paths = new Set([target, dir].filter(x => typeof x === 'string' && path.isAbsolute(x)).map(x => path.resolve(x)));
+  const found = new Map();
+  const unread = [];
+  await pool([...state.repos], 4, async repo => {
+    let wts;
+    try { wts = await worktreesOf(repo); } catch { unread.push(repo.path); return; }
+    for (const w of wts) if (w.branch === target || paths.has(w.path) || paths.has(realpath(w.path))) found.set(w.path, { repo, path: w.path, branch: w.branch });
+  });
+  const all = [...found.values()];
+  if (!all.length) throw new Error(`No worktree “${target}”. Use its folder or its branch, see: skiffcode list${unread.length ? `\nCould not read: ${unread.join(', ')}` : ''}`);
+  if (all.length > 1) throw new Error(`Several worktrees match “${target}”. Use the path:\n${all.map(w => `  ${w.path}  (${w.branch || 'no branch'})`).join('\n')}`);
+  return all[0];
+}
+
+/** What git status sees in a worktree, and what it can't: { changes, hidden, submodules }. Throws when git can't tell. */
+async function worktreeFiles(repoPath, p) {
+  const at = ['rev-parse', '--path-format=absolute'];
+  const [top, common] = (await git.git(p, [...at, '--show-toplevel', '--git-common-dir'])).split('\n');
+  const own = (await git.git(repoPath, [...at, '--git-common-dir'])).trim();
+  // Without its .git file, a worktree inside another repo's folder would report that repo's status
+  if (realpath(top) !== realpath(p) || realpath(common) !== realpath(own)) throw new Error('the folder is not this worktree any more');
+  const s = await git.status(p);
+  const entries = (await git.git(p, ['ls-files', '-v', '-s', '-z'])).split('\0').filter(Boolean).map(e => ({ tag: e[0], mode: e.slice(2, 8), path: e.slice(e.indexOf('\t') + 1) }));
+  return {
+    changes: new Set([...s.staged, ...s.changes, ...s.untracked, ...s.conflicts].map(f => f.path)).size,
+    // assume-unchanged (lower case) and skip-worktree (S): git removes these files without a word about their edits
+    hidden: entries.filter(e => /[a-zS]/.test(e.tag) && !isMissing(path.join(p, e.path))).length,
+    submodules: entries.some(e => e.mode === '160000'),
+  };
+}
+
+/** Saved Claude conversations of a folder that can be deleted by id. */
+const conversationIdsOf = p => history.listConversations(p, claudeDirs(), new Map(), Infinity).map(x => x.id).filter(id => id.length === 36);
+
+const CONVERSATION_BLOCKS = { running: 'a session in another worktree runs it', live: 'Claude runs it outside SkiffCode', active: 'it was used in the last two minutes' };
+/** Map id -> why it can't be deleted now. own: the worktree's sessions, which count as stopped by us. */
+function blockedConversations(ids, own) {
+  const dirs = claudeDirs();
+  const live = history.liveConversations(dirs);
+  // Until we stop it, the live process is most likely our own session's. The check after the stop finds any other.
+  for (const s of own) if (sessions.stateOf(s.id) !== 'ended' && live.has(claudeIdOf(s))) live.set(claudeIdOf(s), false);
+  const stopped = new Set(own.map(claudeIdOf));
+  const holders = new Map([...claudeHolders()].map(([id, list]) => [id, list.filter(s => !own.some(o => o.id === s.id))]));
+  const out = new Map();
+  for (const id of ids) {
+    const reason = conversationBlock(id.toLowerCase(), { live, holders, activeAt: history.conversationFootprint(dirs, id).activeAt, stopped });
+    if (reason) out.set(id, CONVERSATION_BLOCKS[reason]);
+  }
+  return out;
+}
+
+/** The answer of deleteWorktree, for a description, a success and a refusal alike. */
+const removalResult = () => ({
+  worktree: null, repo: null, branch: null, sha: null, missing: false,
+  changes: null, unpushed: null, merged: null, sessions: [], conversations: [], ignoredTotal: null, ignored: [],
+  removed: false, branchResult: null, sessionsStopped: [], conversationsDeleted: [], blockers: [], errors: [],
+});
+
+/** Facts about a worktree and every reason not to remove it now. Changes nothing. afterStop: its sessions were just stopped. */
+async function removalPlan(repo, p, { from, now, withBranch, withConversations }, afterStop) {
+  const plan = { ...removalResult(), worktree: p, repo: repo.path };
+  const block = reason => void plan.blockers.push(reason);
+  const w = (await worktreesOf(repo)).find(x => x.path === p);
+  if (!w) { block('git does not list it any more'); return plan; }
+  plan.branch = w.branch || null;
+  plan.sha = w.head || null;
+  if (w.isMain) { block(w.folder ? 'it is a plain folder, not a git worktree' : 'it is the main checkout of its repository'); return plan; }
+  const own = sessionsAt(p);
+  plan.sessions = own.map(s => ({ id: s.id, name: s.name, kind: s.kind, state: sessions.stateOf(s.id) }));
+  if (own.some(s => s.id === from)) block('the calling session runs in it');
+  if (w.locked) block('it is locked (git worktree unlock)');
+  for (const s of own) {
+    if (afterStop && sessions.stateOf(s.id) !== 'ended') block(`“${s.name}” started again`);
+    const busy = cliBusy(s, now, 'stop');
+    if (busy) block(busy);
+  }
+
+  plan.missing = isMissing(p);
+  if (plan.missing) plan.ignoredTotal = 0;
+  else {
+    try {
+      const f = await worktreeFiles(repo.path, p);
+      plan.changes = f.changes;
+      if (f.changes) block(`${f.changes} uncommitted or untracked file${f.changes === 1 ? '' : 's'}`);
+      if (f.hidden) block(`git ignores edits in ${f.hidden} file${f.hidden === 1 ? '' : 's'} (assume-unchanged or skip-worktree, see: git ls-files -v)`);
+      if (f.submodules) block('it has submodules, and git only removes those by force');
+    } catch (e) { block(`its git status could not be read: ${e.message}`); }
+    const real = realpath(p);
+    const inside = [...new Set([...knownRoots, ...state.repos.map(r => r.path)])].filter(x => realpath(x) !== real && within(real, realpath(x)) && !isMissing(x));
+    for (const x of inside) block(`another worktree or repository is inside it: ${x}`);
+    try {
+      const names = (await git.git(p, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'])).split('\0').filter(Boolean);
+      plan.ignoredTotal = names.length;
+      plan.ignored = names.slice(0, 20);
+    } catch { /* stays null: unknown */ }
+  }
+
+  if (w.branch) {
+    // Read before the merge check: a branch that moves during it no longer has this sha when it is deleted
+    plan.sha = (await git.git(repo.path, ['rev-parse', '--verify', '--quiet', `refs/heads/${w.branch}`]).catch(() => '')).trim() || null;
+    plan.branchResult = 'kept';
+    const bases = [];
+    for (const b of await mergeCandidates(repo.path, p, w.branch)) {
+      // A bare sha recorded as the base keeps no commit alive
+      if ((await git.git(repo.path, ['rev-parse', '--symbolic-full-name', b]).catch(() => '')).startsWith('refs/')) bases.push(b);
+    }
+    plan.merged = await git.mergedInto(repo.path, w.branch, bases).catch(() => null);
+    if (withBranch && !(plan.merged && plan.sha)) block(`branch ${w.branch} (${plan.sha || 'no commit yet'}) is not proven merged${bases.length ? ` into ${bases.join(' or ')}` : ''}`);
+  } else {
+    const kept = await git.git(repo.path, ['for-each-ref', '--count=1', '--contains', w.head, '--format=%(refname)', 'refs/heads', 'refs/remotes', 'refs/tags']).catch(() => '');
+    if (!kept.trim()) block(`its commit ${w.head} is on no branch, remote branch or tag`);
+    if (withBranch) block('it has no branch to delete (detached HEAD)');
+  }
+  if (plan.sha) plan.unpushed = await git.git(repo.path, ['rev-list', '--count', plan.sha, '--not', '--remotes']).then(Number, () => null);
+
+  plan.conversations = conversationIdsOf(p);
+  if (withConversations) for (const [id, why] of blockedConversations(plan.conversations, own)) block(`conversation ${id} can’t be deleted: ${why}`);
+  return plan;
+}
+
 /** Commands from the `skiffcode` launcher, for scripts and Claude skills. */
 const cli = {
   /** Worktree for <branch> in the repo at <dir> (created if needed) + a Claude session in it. */
@@ -1664,6 +1802,75 @@ const cli = {
     const { deleted } = await api['sessions.purge']({ id: s.id });
     console.log(`skiffcode: deleted session ${s.id} “${s.name}” (${s.kind}) in ${s.worktreePath}, Claude conversation ${cid || 'none'}, ${deleted.length} paths`);
     return { id: s.id, name: s.name, kind: s.kind, deleted: deleted.length };
+  },
+  /**
+   * Removes a worktree that has nothing to lose, and on request its merged branch and its saved conversations.
+   * Without `confirm: true` it only describes the worktree and lists what blocks the removal.
+   */
+  async deleteWorktree({ target, dir, from, confirm, now, branch, conversations }) {
+    const opts = { from, now: now === true, withBranch: branch === true, withConversations: conversations === true };
+    let repo, p, res;
+    try {
+      ({ repo, path: p } = await findWorktree(target, dir));
+      res = await removalPlan(repo, p, opts);
+    } catch (e) {
+      return { ...removalResult(), blockers: [e.message] };
+    }
+    if (confirm !== true || res.blockers.length) return res;
+
+    const stopped = [];
+    const attempt = async (what, fn) => { try { await fn(); } catch (e) { res.errors.push(`${what}: ${e.message}`); } };
+    try {
+      const own = sessionsAt(p);
+      for (const s of own) {
+        if (sessions.stateOf(s.id) === 'ended') continue;
+        stopped.push({ id: s.id, name: s.name });
+        await sessions.stop(s.id);
+      }
+      // Again, now that nothing of ours writes there: a session may have left a file or a commit on its way out
+      const was = res.branch;
+      res = await removalPlan(repo, p, opts, true);
+      if (res.branch !== was) res.blockers.push(`it switched from ${was || 'no branch'} to ${res.branch || 'no branch'} meanwhile`);
+      if (res.blockers.length) return res;
+
+      try {
+        await git.removeWorktree(repo.path, p, 0);
+      } catch (e) {
+        // Git checks first, so a refusal changes nothing. But after a file it can't delete it has already dropped the worktree.
+        const listed = await git.listWorktrees(repo.path).then(l => l.some(x => x.path === p), () => true);
+        res.errors.push(listed ? `git did not remove the worktree: ${e.message}` : `git dropped the worktree but could not delete all of ${p}: ${e.message}`);
+        if (!listed) broadcast('worktrees.changed', { repo: repo.path });
+        return res;
+      }
+      res.removed = true;
+
+      for (const id of new Set([...own, ...sessionsAt(p)].map(s => s.id))) await attempt(`session ${id} was not removed`, () => sessions.forget(id));
+      await attempt('SkiffCode’s saved data of the worktree was not removed', () => forgetWorktree(repo.path, p));
+      if (opts.withBranch) await attempt(`branch ${res.branch} was kept`, async () => {
+        const sha = (await git.git(repo.path, ['rev-parse', '--verify', '--quiet', `refs/heads/${res.branch}`]).catch(() => '')).trim();
+        if (sha !== res.sha) throw new Error(`it changed after the check (was ${res.sha}, now ${sha || 'gone'})`);
+        await git.deleteBranch(repo.path, res.branch, true); // -d would accept "merged into its own upstream"; the merge is proven above
+        res.branchResult = 'deleted';
+        logBranchDeleted(repo.path, res.branch, sha, `${res.merged.how} into ${res.merged.base}`);
+      });
+      if (opts.withConversations && res.conversations.length) await attempt('conversations were kept', () => {
+        // No await from this check to the delete, so nothing can start one of them in between
+        const blocked = blockedConversations(res.conversations, own);
+        for (const [id, why] of blocked) res.errors.push(`conversation ${id} was kept: ${why}`);
+        for (const r of history.deleteConversations(claudeDirs(), res.conversations.filter(id => !blocked.has(id)), [p])) {
+          if (r.error) res.errors.push(`conversation ${r.id} was not deleted completely: ${r.error}`);
+          else res.conversationsDeleted.push(r.id);
+        }
+      });
+      broadcast('worktrees.changed', { repo: repo.path });
+      return res;
+    } catch (e) {
+      res.errors.push(e.message);
+      return res;
+    } finally {
+      res.sessionsStopped = stopped;
+      console.log(`skiffcode: CLI ${res.removed ? 'removed' : 'did not remove'} worktree ${p}, branch ${res.branch || 'none'} (${res.sha || 'no commit'}, ${res.branchResult || 'none'}), sessions stopped: ${stopped.map(s => `${s.id} “${s.name}”`).join(', ') || 'none'}, conversations deleted: ${res.conversationsDeleted.join(', ') || 'none'}`);
+    }
   },
   /** Repos, worktrees and sessions, for scripts. A running Claude session has its context use, when known. */
   async list() {

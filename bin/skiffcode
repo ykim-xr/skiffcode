@@ -22,6 +22,10 @@
 #                            <session> is a name, an id or an id prefix (see: skiffcode list);
 #                            inside a session, $SKIFFCODE_SESSION_ID names that session
 #                            A prompt gets a first line saying it came from the CLI, and from which session.
+#   skiffcode delete --worktree <path|branch> [--branch] [--conversations] [--now] [--yes] [--json]
+#                            remove a worktree with nothing to lose in it; without --yes only describe it (never asks).
+#                            --branch: also its branch, if merged; --conversations: also its saved Claude conversations;
+#                            --now: also when a Claude session in it is busy
 #   skiffcode update         get the latest version from GitHub and reinstall (sessions keep running)
 #   skiffcode version
 #
@@ -206,7 +210,7 @@ open_url() { # url, app(1/0)
 cli() {
   local cmd="$1"; shift
   local -a pos=()
-  local base="" name="" prompt="" claude=1 show=1 json=0 now=0 yes=0 fresh=0
+  local base="" name="" prompt="" claude=1 show=1 json=0 now=0 yes=0 fresh=0 worktree="" branch=0 convs=0
   while (($#)); do
     case "$1" in -b|--base|-n|--name|-p|--prompt) (($# >= 2)) || die "$1 needs a value" ;; esac
     case "$1" in
@@ -222,12 +226,30 @@ cli() {
       --now) now=1; shift ;;
       --fresh) fresh=1; shift ;;
       -y|--yes) yes=1; shift ;;
-      -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      --worktree|--worktree=*|--branch|--conversations)
+        [[ "$cmd" == delete ]] || die "unknown option: $1"
+        case "$1" in
+          --branch) branch=1; shift; continue ;;
+          --conversations) convs=1; shift; continue ;;
+        esac
+        [[ -z "$worktree" ]] || die "only one --worktree at a time"
+        if [[ "$1" == --worktree ]]; then worktree="${2:-}"; shift; else worktree="${1#*=}"; fi
+        # A flag in its place means the value was forgotten
+        case "$worktree" in ''|-*) die "--worktree needs a folder or a branch" ;; esac
+        shift ;;
+      -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
       -*) die "unknown option: $1" ;;
       *) pos+=("$1"); shift ;;
     esac
   done
   [[ "$prompt" == "-" ]] && prompt="$(cat)"
+  if [[ -n "$worktree" ]]; then
+    ((${#pos[@]} == 0)) || die "give a session or --worktree, not both"
+    start >&2
+    cli_delete_worktree "$worktree" "$branch" "$convs" "$now" "$yes" "$json"
+    return
+  fi
+  ((branch == 0 && convs == 0)) || die "--branch and --conversations need --worktree"
   local dir="" session=""
   if [[ "$cmd" == stop || "$cmd" == restart || "$cmd" == delete ]]; then
     [[ -n "${pos[0]:-}" ]] || die "usage: skiffcode $cmd <session> [--now]$([[ $cmd == restart ]] && echo ' [--fresh] [--prompt <text>|-]')$([[ $cmd == delete ]] && echo ' [--yes]')  (see: skiffcode list)"
@@ -298,6 +320,73 @@ cli_delete() {
     })().catch(err => { console.error("skiffcode: " + err.message); process.exit(1); });
   ' "$PORT"
 }
+
+# Never asks: without --yes it only describes. The server makes every check, and makes them again on the confirmed call.
+cli_delete_worktree() {
+  SKIFFCODE_TOKEN="$(token)" CLI_TARGET="$1" CLI_BRANCH="$2" CLI_CONVS="$3" CLI_NOW="$4" CLI_YES="$5" CLI_JSON="$6" node -e '
+    const fs = require("fs"), path = require("path");
+    const e = process.env;
+    const on = k => e[k] === "1";
+    const target = e.CLI_TARGET;
+    // The server runs in another folder. A missing folder has no real path, but its parent may.
+    let dir = path.resolve(target);
+    try { dir = fs.realpathSync(dir); } catch {
+      try { dir = path.join(fs.realpathSync(path.dirname(dir)), path.basename(dir)); } catch { /* as typed */ }
+    }
+    const plain = s => String(s).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "?"); // file names may hold terminal codes
+    const say = s => console.log(plain(s));
+    const warn = s => console.error(plain(s));
+    const count = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+    const ignored = n => count(n, "git-ignored file or folder", "git-ignored files or folders");
+    const describe = r => {
+      const sha = (r.sha || "").slice(0, 7);
+      say(`Worktree  ${r.worktree}  (${r.branch ? "branch " + r.branch : "no branch, at " + (sha || "no commit")})`);
+      say([
+        r.missing ? "folder is missing" : r.changes === null ? "git status unknown" : r.changes ? count(r.changes, "changed file") : "clean",
+        count(r.sessions.length, "session"),
+        ...(r.branch ? [r.merged ? `merged into ${r.merged.base} (${r.merged.how})` : "not proven merged"] : []),
+      ].join(", "));
+      if (r.unpushed) say(`${count(r.unpushed, "commit")} not on any remote`);
+      if (r.unpushed === null) say("Unpushed commits could not be counted");
+      for (const s of r.sessions) say(`  ${s.kind === "claude" ? "claude" : "shell "}  ${s.name}  (${s.state})  ${s.id.slice(0, 8)}`);
+      if (r.conversations.length) say(`${count(r.conversations.length, "saved conversation")} (${on("CLI_CONVS") ? "deleted too" : "kept without --conversations"})`);
+      if (r.ignoredTotal === null) say("Git-ignored files could not be listed. They go with the folder.");
+      else if (r.ignoredTotal) say(`${ignored(r.ignoredTotal)} in it, deleted with the folder: ${r.ignored.map(n => n.replace(/\n/g, "?")).join(", ")}${r.ignoredTotal > r.ignored.length ? `, and ${r.ignoredTotal - r.ignored.length} more` : ""}`);
+      if (!r.blockers.length) say(`Run again with --yes to remove it.${r.merged && !on("CLI_BRANCH") ? " Add --branch to delete the branch too." : ""}`);
+    };
+    const report = r => {
+      if (r.removed) {
+        say(`Removed worktree ${r.worktree}`);
+        if (r.branchResult === "deleted") say(`Deleted branch ${r.branch} (was ${r.sha.slice(0, 7)})`);
+        else if (r.branch) say(`Kept branch ${r.branch}`);
+        if (r.conversationsDeleted.length) say(`Deleted ${count(r.conversationsDeleted.length, "conversation")}`);
+        else if (r.conversations.length) say(`Kept ${count(r.conversations.length, "conversation")}`);
+        if (r.ignoredTotal === null) say("Git-ignored files went with it (they could not be listed)");
+        else if (r.ignoredTotal) say(`${ignored(r.ignoredTotal)} went with it`);
+      }
+      if (r.sessionsStopped.length) say(`Stopped ${r.sessionsStopped.map(s => `“${s.name}”`).join(", ")}`);
+    };
+    (async () => {
+      const args = { target, dir, from: e.SKIFFCODE_SESSION_ID || undefined, branch: on("CLI_BRANCH"), conversations: on("CLI_CONVS"), now: on("CLI_NOW"), confirm: on("CLI_YES") };
+      const j = await (await fetch(`http://127.0.0.1:${process.argv[1]}/api/cli`, { method: "POST", headers: { "x-skiffcode-token": e.SKIFFCODE_TOKEN, "content-type": "application/json" }, body: JSON.stringify({ cmd: "deleteWorktree", args }) })).json();
+      if (!j.ok) throw new Error(j.error);
+      const r = j.result;
+      const bad = r.blockers.length || r.errors.length;
+      if (bad) process.exitCode = 1;
+      if (on("CLI_JSON")) return console.log(JSON.stringify(r, null, 2));
+      if (on("CLI_YES")) report(r);
+      else if (r.worktree) describe(r);
+      if (!bad) return;
+      if (!r.worktree) return warn(`skiffcode: ${r.blockers[0]}`);
+      warn(`skiffcode: ${r.removed ? "the worktree is removed, but not everything went as asked" : "the worktree " + (on("CLI_YES") ? "was not" : "can’t be") + " removed"}:`);
+      for (const b of [...r.blockers, ...r.errors]) warn(`  - ${b}`);
+    })().catch(err => {
+      if (on("CLI_JSON")) console.log(JSON.stringify({ blockers: [], errors: [err.message] }, null, 2));
+      console.error("skiffcode: " + err.message);
+      process.exitCode = 1;
+    });
+  ' "$PORT"
+}
 case "${1:-}" in
   new|claude|list|delete) c="$1"; shift; cli "$c" "$@"; exit $? ;;
   stop|restart) if (($# > 1)); then c="$1"; shift; cli "$c" "$@"; exit $?; fi ;;
@@ -312,7 +401,7 @@ case "${1:-}" in
   url) if [[ -n "${2:-}" && ! -d "$2" ]]; then die "not a folder: $2"; fi; start; url "${2:+$(cd "$2" && pwd -P)}"; echo; exit 0 ;;
   --tab) app=0; shift ;;
   --app) shift ;;
-  -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 # Sortable by time. BSD date prints a literal N for %N: use seconds padded to nanosecond width.
