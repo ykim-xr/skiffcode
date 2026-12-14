@@ -2353,7 +2353,8 @@ function startServer() {
   const wtRepo = name => {
     const dir = path.join(tmp, 'code', name);
     fs.mkdirSync(dir);
-    sh(`git init -q --bare -b main ../${name}.git && git init -q -b main && echo ign/ > .gitignore && echo a > a && git add . && ${G} commit -qm init && git remote add origin ${dir}.git && git push -q origin main`, dir);
+    // No background maintenance after a commit: its lock file comes and goes in .git while a step compares the folder
+    sh(`git init -q --bare -b main ../${name}.git && git init -q -b main && git config maintenance.auto false && echo ign/ > .gitignore && echo a > a && git add . && ${G} commit -qm init && git remote add origin ${dir}.git && git push -q origin main`, dir);
     return dir;
   };
   const addWt = (dir, branch, script = ':') => {
