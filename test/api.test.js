@@ -375,6 +375,34 @@ function startServer() {
     await c.call('sessions.forget', { id: busy.id });
   });
 
+  await step('sessions.restart: a draft is text at the prompt; Enter, Ctrl+C, a command and keys that type nothing leave none', async () => {
+    const PASTE = (t) => `\x1b[200~${t}\x1b[201~`;
+    const cases = [
+      ['printable text', 'abc', true],
+      ['Enter alone', '\r', false],
+      ['text then Enter in one chunk', 'abc\r', false],
+      ['Enter then text in one chunk', '\rabc', true],
+      ['Ctrl+C after text', ['abc', '\x03'], false],
+      ['a paste with an Enter inside', PASTE('line1\rline2'), true],
+      ['arrows, Esc, function key and focus reports', ['\x1b[A\x1b[B', '\x1b', '\x1bOP\x1b[15~\x1b[I\x1b[O'], false],
+      ['a bash-mode command and Enter', ['! gh run rerun 1', '\r'], false],
+    ];
+    plan('SessionStart,Stop,hang');
+    const ss = [];
+    for (const [name] of cases) ss.push(await claudeIn(`draft-${ss.length}`, () => 'Stop'));
+    for (const x of ss) await idleLongEnough(x);
+    for (const [i, [, input]] of cases.entries()) {
+      await c.call('term.open', { id: ss[i].id, cols: 80, rows: 24 });
+      for (const chunk of [].concat(input)) c.input(ss[i].id, chunk);
+    }
+    await c.call('hello'); // the server handles messages in order: the input is in by now
+    for (const [i, [name, , draft]] of cases.entries()) {
+      const r = await c.call('sessions.restart', { id: ss[i].id, cols: 80, rows: 24 });
+      assert.deepEqual(r, draft ? { queued: true, reason: 'text is typed at its prompt' } : { restarted: true }, name);
+    }
+    for (const x of ss) await c.call('sessions.forget', { id: x.id });
+  });
+
   await step('sessions.restartAll: only free Claudes restart now; a working one, one with a subagent running and one with a draft wait', async () => {
     const free = await claudeIn('ra-free', () => 'Stop');
     const typed = await claudeIn('ra-typed', () => 'Stop');
@@ -394,6 +422,9 @@ function startServer() {
     const r = await c.call('sessions.restartAll', { cols: 80, rows: 24 });
     assert.equal(r.failed, 0);
     assert.ok(r.waiting >= 3 && r.restarted >= 1, JSON.stringify(r));
+    assert.equal(r.waitingSessions.length, r.waiting);
+    assert.deepEqual(r.waitingSessions.find(w => w.id === typed.id), { id: typed.id, name: 'ra-typed', reason: 'text is typed at its prompt' });
+    assert.equal(r.waitingSessions.find(w => w.id === busy.id).reason, 'it is working');
     await until(() => resumeLaunches().slice(before).includes(free.claudeId), 'the free session restarted with --resume');
     const wait = pendingRestart();
     for (const x of [typed, busy, bg]) assert.ok(wait.includes(x.id), `${x.id} waits`);

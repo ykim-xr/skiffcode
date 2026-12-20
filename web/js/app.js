@@ -550,22 +550,39 @@ const actions = {
       return false;
     }
   },
-  /** Restart every running Claude session. Idle ones restart now; a busy one restarts when its turn ends. */
+  /** Restart every running Claude session. Idle ones restart now; a busy one restarts when it is free, or at once from the toast. */
   async restartAllClaude() {
     const live = store.sessions.filter(s => s.kind === 'claude' && s.state !== 'ended');
     if (!live.length) return toast('No running Claude sessions.');
     const v = await confirmDialog({
       title: `Restart ${plural(live.length, 'Claude session')}?`,
-      detail: `Each one comes back with its conversation, running the Claude that is installed now. A session that is still working restarts when it finishes.`,
+      detail: `Each one comes back with its conversation, running the Claude that is installed now. A session that can’t restart cleanly yet (it is working, or text is typed at its prompt) waits until it is free.`,
       buttons: [{ label: 'Restart all', value: 'yes', primary: true }],
     });
     if (v !== 'yes') return;
     try {
-      const { restarted, waiting, failed } = await call('sessions.restartAll', TERM_SIZE);
-      toast(`Restarted ${restarted}${waiting ? `; ${waiting} will restart when they finish` : ''}${failed ? `; ${failed} failed` : ''}.`, { kind: failed ? 'error' : undefined, icon: 'claude', timeout: 4000 });
+      const { restarted, waiting, failed, waitingSessions = [] } = await call('sessions.restartAll', TERM_SIZE);
+      const shown = waitingSessions.slice(0, 3).map(w => `“${w.name}” (${w.reason})`);
+      if (waitingSessions.length > 3) shown.push(`and ${waitingSessions.length - 3} more`);
+      const text = `Restarted ${restarted}.${waiting ? ` Waiting: ${shown.join(', ')}.` : ''}${failed ? ` ${failed} failed.` : ''}`;
+      toast(text, {
+        kind: failed ? 'error' : undefined,
+        icon: 'claude',
+        timeout: waitingSessions.length ? 0 : 4000,
+        actions: waitingSessions.length ? [{ label: 'Restart now', action: () => actions.restartWaiting(waitingSessions) }] : [],
+      });
     } catch (e) {
       toast(e.message, { kind: 'error' });
     }
+  },
+  /** Restart sessions that "Restart all" left waiting, at once. Cuts off what they are doing. */
+  async restartWaiting(list) {
+    let restarted = 0;
+    let failed = 0;
+    for (const w of list) {
+      try { await call('sessions.restart', { id: w.id, now: true, ...TERM_SIZE }); restarted++; } catch { failed++; }
+    }
+    toast(`Restarted ${restarted}.${failed ? ` ${failed} failed.` : ''}`, { kind: failed ? 'error' : undefined, icon: 'claude', timeout: 4000 });
   },
   /** Ask before closing a running Claude session; shells and stopped sessions close right away. */
   async confirmCloseSession(s) {

@@ -20,6 +20,26 @@ const PEER_TAG_RE = /(?:"prompt":"|<\\?\/cross-session-message>(?:\\[nrt]|\s)*)(
 const RESTART_IDLE_MS = 3000; // idle this long before a restart: see restartable()
 const HOOK_STATES = new Set(['working', 'question', 'permission', 'idle']);
 const UUID_RE = new RegExp(`^${UUID.source}$`, 'i');
+/**
+ * Whether the prompt holds a draft after this input. Printable text and bracketed pastes make one;
+ * Enter (outside a paste) and Ctrl+C empty it; arrows, Esc and other keys change nothing.
+ */
+function draftAfter(draft, text) {
+  let paste = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (paste) {
+      if (text.startsWith('\x1b[201~', i)) { paste = false; i += 5; } else draft = true;
+    } else if (ch === '\x1b') {
+      if (text.startsWith('\x1b[200~', i)) { paste = true; draft = true; i += 5; continue; }
+      const m = /^\x1b(?:\[[0-?]*[ -\/]*[@-~]|O.|.)?/.exec(text.slice(i, i + 64));
+      i += m[0].length - 1;
+    } else if (ch === '\r' || ch === '\x03') draft = false;
+    else if (ch >= ' ' && ch !== '\x7f') draft = true;
+  }
+  return draft;
+}
+
 const needsYou = s => s === 'question' || s === 'permission';
 // Claude's own line, "⎿  Interrupted · What should Claude do instead?" (older: "⎿  Interrupted by user").
 // The gap may be drawn with cursor moves, which are stripped first.
@@ -191,7 +211,7 @@ class Sessions extends EventEmitter {
     const l = this.live.get(id);
     if (!l || l.state !== 'idle') return 'it is working';
     if (Date.now() - l.changedAt < RESTART_IDLE_MS) return 'it only just finished';
-    if (l.typedSinceIdle) return 'text is typed at its prompt';
+    if (l.draft) return 'text is typed at its prompt';
     if (this.busy.has(id)) return 'a command it started is still running';
     if ((this.agentList(id) || []).some(a => a.state === 'running')) return 'a subagent is still running';
     return null;
@@ -244,19 +264,20 @@ class Sessions extends EventEmitter {
   /** Restarts the free Claude sessions now. A busy one is never cut off: it restarts when it is free (see settleRestart). */
   async restartAll(cols, rows) {
     let restarted = 0;
-    let waiting = 0;
+    const waiting = [];
     let failed = 0;
     for (const s of [...this.state.sessions]) {
       if (s.kind !== 'claude' || this.stateOf(s.id) === 'ended') continue;
       try {
-        if ((await this.restartWhenFree(s.id, cols, rows)).queued) waiting++;
+        const r = await this.restartWhenFree(s.id, cols, rows);
+        if (r.queued) waiting.push({ id: s.id, name: s.name, reason: r.reason });
         else restarted++;
       } catch (e) {
         failed++;
         console.error(`skiffcode: restart of ${s.id} failed: ${e.message}`);
       }
     }
-    return { restarted, waiting, failed };
+    return { restarted, waiting: waiting.length, failed, waitingSessions: waiting };
   }
 
   /** Runs on the timer, after a scan of running commands. Restarts waiting sessions that are free now; drops ones that ended. */
@@ -293,7 +314,7 @@ class Sessions extends EventEmitter {
     const title = path.join(this.statusDir, `${id}.title`);
     const l = this.live.get(id);
     const typed = String(name).replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim();
-    if (typed && l && l.state === 'idle' && !l.typedSinceIdle && hostAlive(this.sock(id))) {
+    if (typed && l && l.state === 'idle' && !l.draft && hostAlive(this.sock(id))) {
       try {
         const c = await new PtyClient(this.sock(id)).connect();
         c.write(`/rename ${typed}`);
@@ -425,7 +446,7 @@ class Sessions extends EventEmitter {
     if (l.state === 'question' && state === 'permission' && !local) return;
     const from = l.state;
     l.state = state;
-    if (state === 'idle') l.typedSinceIdle = false;
+    if (state === 'idle') l.draft = false;
     if (!local || state === 'ended') this.settleAgents(id, state); // a hook said so, or Claude exited
     l.changedAt = Date.now();
     const s = this.state.session(id);
@@ -605,7 +626,7 @@ class Sessions extends EventEmitter {
     // xterm.js reports focus changes as input when Claude turns on focus reporting; that is not typing.
     const text = data.toString('latin1').replace(/\x1b\[[IO]/g, '');
     if (!text) return;
-    if (l) l.typedSinceIdle = true;
+    if (l) l.draft = draftAfter(l.draft, text);
     if (!s || !l || s.kind !== 'claude' || !needsYou(l.state)) return;
     const esc = text === '\x1b';
     const answered = esc || text.includes('\r') || /^[1-9]$/.test(text);

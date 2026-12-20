@@ -3490,6 +3490,36 @@ const G = {};
     await page.waitForSelector('.toast >> text=/^Restarted \\d+/');
     for (let i = 0; i < 50 && resumes() < 1; i++) await sleep(100);
     assert.equal(resumes(), 1, 'restarted once, with --resume');
+    await page.evaluate(id => import('/js/rpc.js').then(r => r.call('sessions.forget', { id })), s.id);
+  });
+
+  await step('palette: Restart all names the sessions that wait and why; Restart now restarts them at once', async () => {
+    const wt = await page.evaluate(() => window.skiffcode.active.root);
+    const create = name => page.evaluate(([w, n]) => import('/js/rpc.js').then(r => r.call('sessions.create', { kind: 'claude', worktreePath: w, name: n, cols: 80, rows: 24 })), [wt, name]);
+    const hold = path.join(tmp, 'hold-restart-all');
+    plan('SessionStart,UserPromptSubmit,Stop,hang');
+    const free = await create('ra-free');
+    await inPageUntil(page, id => import('/js/store.js').then(m => { const x = m.store.sessions.find(y => y.id === id); return !!x && x.state === 'idle' && !!x.prompted && Date.now() - x.changedAt > 3300; }), free.id, { what: 'ra-free to be idle for 3.3 s' });
+    plan(`SessionStart,UserPromptSubmit,WaitFile:${hold},Stop,hang`);
+    const busy = await create('ra-busy');
+    await inPageUntil(page, id => import('/js/store.js').then(m => { const x = m.store.sessions.find(y => y.id === id); return !!x && x.state === 'working' && !!x.prompted; }), busy.id, { what: 'ra-busy to be working' });
+    const resumes = id => fs.readFileSync(process.env.FAKE_LOG, 'utf8').trim().split('\n').map(JSON.parse).filter(l => l.args[l.args.indexOf('--resume') + 1] === id).length;
+    plan('SessionStart,Stop,hang');
+    await page.keyboard.press('Control+Shift+P');
+    await page.fill('.qp-input', 'Restart all Claude');
+    await page.keyboard.press('Enter');
+    await page.click('.modal .btn >> text=Restart all');
+    await page.waitForSelector('.toast >> text=/Waiting: .*“ra-busy” \\(it is working\\)/');
+    for (let i = 0; i < 50 && resumes(free.claudeId) < 1; i++) await sleep(100);
+    assert.equal(resumes(free.claudeId), 1, 'the free session restarted');
+    assert.equal(resumes(busy.claudeId), 0, 'the working one waits');
+    await sleep(4500); // a toast with an action stays until dismissed
+    assert.ok(await page.locator('.toast >> text=/ra-busy/').count(), 'the toast is still there');
+    await page.click('.toast .btn >> text=Restart now');
+    await page.waitForSelector('.toast >> text=/^Restarted \\d+\\./');
+    for (let i = 0; i < 50 && resumes(busy.claudeId) < 1; i++) await sleep(100);
+    assert.equal(resumes(busy.claudeId), 1, 'the waiting session restarted at once');
+    for (const x of [free, busy]) await page.evaluate(id => import('/js/rpc.js').then(r => r.call('sessions.forget', { id })), x.id);
   });
 
   await step('no JavaScript errors', async () => {
