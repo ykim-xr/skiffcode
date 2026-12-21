@@ -19,12 +19,18 @@ const LINK_TTL_MS = 12 * 3600e3;
 const PEER_TAG_RE = /(?:"prompt":"|<\\?\/cross-session-message>(?:\\[nrt]|\s)*)(<cross-session-message\b[^>]*>)/g;
 const RESTART_IDLE_MS = 3000; // idle this long before a restart: see restartable()
 const HOOK_STATES = new Set(['working', 'question', 'permission', 'idle']);
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']; // what `claude --effort` takes
 const UUID_RE = new RegExp(`^${UUID.source}$`, 'i');
+const KEY_OR_REPLY_RE = /\x1b(?:[\]PX^_][^\x00-\x1f]*(?:\x07|\x1b\\)|\[[0-?]*[ -\/]*[@-~]|O.|.)?/y;
+// WHY: Alt+] and Alt+P send the same two characters that start a reply, so only a longer start counts as a
+// reply cut in two. Waiting after the bare two would hide the text typed next.
+const CUT_REPLY_RE = /\x1b(?:\]\d+;|P[\d>!$+]|_G)[^\x00-\x1f]*\x1b?$/y;
+const matchAt = (re, text, i) => { re.lastIndex = i; const m = re.exec(text); return m && m[0]; };
 /**
  * Whether the prompt holds a draft after this input. Printable text and bracketed pastes make one;
  * Enter (outside a paste) and Ctrl+C empty it; arrows, Esc and other keys change nothing.
  */
-function draftAfter(draft, text) {
+function draftAfter(draft, text, { continued = false } = {}) {
   let paste = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -32,12 +38,12 @@ function draftAfter(draft, text) {
       if (text.startsWith('\x1b[201~', i)) { paste = false; i += 5; } else draft = true;
     } else if (ch === '\x1b') {
       if (text.startsWith('\x1b[200~', i)) { paste = true; draft = true; i += 5; continue; }
-      const m = /^\x1b(?:\[[0-?]*[ -\/]*[@-~]|O.|.)?/.exec(text.slice(i, i + 64));
-      i += m[0].length - 1;
+      if (!(continued && i === 0) && matchAt(CUT_REPLY_RE, text, i)) return { draft, rest: text.slice(i) };
+      i += matchAt(KEY_OR_REPLY_RE, text, i).length - 1;
     } else if (ch === '\r' || ch === '\x03') draft = false;
     else if (ch >= ' ' && ch !== '\x7f') draft = true;
   }
-  return draft;
+  return { draft, rest: '' };
 }
 
 const needsYou = s => s === 'question' || s === 'permission';
@@ -119,7 +125,7 @@ class Sessions extends EventEmitter {
 
   // ---------------------------------------------------------------- actions
 
-  async create({ kind = 'claude', repoPath, worktreePath, branch, name, cols, rows, command, resumeClaudeId, prompt }) {
+  async create({ kind = 'claude', repoPath, worktreePath, branch, name, cols, rows, command, resumeClaudeId, prompt, startModel, startEffort }) {
     if (!fs.existsSync(worktreePath)) throw new Error(`Folder not found: ${worktreePath}`);
     const siblings = this.state.sessionsIn(worktreePath).filter(s => s.kind === kind).length;
     const base = kind === 'shell' ? 'shell' : branch || path.basename(worktreePath);
@@ -135,6 +141,8 @@ class Sessions extends EventEmitter {
       prompted: !!resumeClaudeId, // an existing conversation: start with --resume
       command: command || undefined, // shells only: run this first (e.g. `claude auth login`)
       initialPrompt: kind === 'claude' && !resumeClaudeId && prompt && String(prompt).trim() ? String(prompt) : undefined, // sent once, on the next start
+      startModel: startModel || undefined,
+      startEffort: startEffort || undefined,
     };
     this.live.set(rec.id, { state: kind === 'shell' ? 'running' : 'starting', changedAt: Date.now(), localAt: Date.now() });
     this.state.update(d => void d.sessions.push(rec));
@@ -172,7 +180,7 @@ class Sessions extends EventEmitter {
     this.agents.delete(id);
     const l = this.live.get(id);
     if (l) l.claudeName = undefined;
-    this.state.update(d => { const x = d.sessions.find(y => y.id === id); if (x) { x.claudeId = crypto.randomUUID(); x.prompted = false; delete x.freshStart; } });
+    this.state.update(d => { const x = d.sessions.find(y => y.id === id); if (x) { x.claudeId = crypto.randomUUID(); x.prompted = false; delete x.freshStart; delete x.lastEffort; } });
   }
 
   /** Runs launches of one session one after another: a second resume then finds the first one's host. */
@@ -234,10 +242,11 @@ class Sessions extends EventEmitter {
    * Restarts one session now, or queues it if it is busy. Returns { restarted } or { queued, reason }.
    * With `now`, restarts whatever the session is doing and drops any queued restart.
    */
-  async restartWhenFree(id, cols, rows, { now, prompt, fresh } = {}) {
+  async restartWhenFree(id, cols, rows, { now, prompt, fresh, startModel, startEffort } = {}) {
     const s = this.state.session(id);
     if (!s || s.kind !== 'claude' || this.stateOf(id) === 'ended') throw new Error('Only a running Claude session can restart');
     this.setNextPrompt(id, prompt);
+    this.setStartOptions(id, { startModel, startEffort });
     if (fresh) this.setFreshStart(id);
     if (!now && !this.restartable(id)) {
       this.queueRestart(id);
@@ -254,6 +263,15 @@ class Sessions extends EventEmitter {
     const text = typeof prompt === 'string' ? prompt.trim() : '';
     if (!text) return;
     this.state.update(d => { const x = d.sessions.find(y => y.id === id); if (x) x.initialPrompt = text; });
+  }
+
+  setStartOptions(id, { startModel, startEffort }) {
+    if (!startModel && !startEffort) return;
+    this.state.update(d => {
+      const x = d.sessions.find(y => y.id === id);
+      if (x && startModel) x.startModel = startModel;
+      if (x && startEffort) { x.startEffort = startEffort; x.startEffortUnused = true; }
+    });
   }
 
   /** The next start of this Claude session begins a new conversation (once, like the prompt). */
@@ -357,16 +375,23 @@ class Sessions extends EventEmitter {
     const cmd = quotedPath(raw) || raw;
     const args = s.prompted ? ['--resume', s.claudeId] : ['--session-id', s.claudeId];
     if (!s.prompted && cfg.nameClaudeSessions !== false) args.push('--name', s.name);
-    args.push('--settings', this.hookFile, ...(cfg.claudeArgs || []));
+    args.push('--settings', this.hookFile);
+    // WHY: `claude --resume` keeps the model but not the effort. Before claudeArgs, so a level set there still wins.
+    if (s.lastEffort && !s.startEffort) args.push('--effort', s.lastEffort);
+    args.push(...(cfg.claudeArgs || []));
+    // WHY: after claudeArgs, because Claude takes the last value of a repeated option.
+    if (s.startModel) args.push('--model', s.startModel);
+    if (s.startEffort) args.push('--effort', s.startEffort);
     if (s.initialPrompt) args.push('--', s.initialPrompt);
     return `${cmd} ${args.map(shq).join(' ')}`;
   }
 
   async launch(s, cols = TERM_SIZE.cols, rows = TERM_SIZE.rows, { preload = false } = {}) {
     this.removeStatus(s.id);
+    if (this.info.has(s.id)) this.info.set(s.id, { ...this.info.get(s.id), modelId: undefined, effort: undefined });
     const l = this.live.get(s.id);
     if (l) l.launchedAt = Date.now(); // lets an open tab see a restart that the state alone does not show
-    this.state.update(d => { const x = d.sessions.find(y => y.id === s.id); if (x) { x.stoppedByUser = undefined; x.interrupted = undefined; } });
+    this.state.update(d => { const x = d.sessions.find(y => y.id === s.id); if (x) { x.stoppedByUser = undefined; x.interrupted = undefined; delete x.startEffortUnused; } });
     const shell = userShell();
     // An interactive login shell gives Claude the same PATH as your terminals (nvm, ~/.local/bin…).
     const command = s.kind === 'claude'
@@ -570,10 +595,13 @@ class Sessions extends EventEmitter {
     const info = {
       contextPct: j.context_window && typeof j.context_window.used_percentage === 'number' ? Math.round(j.context_window.used_percentage) : undefined,
       model: j.model && j.model.display_name,
+      modelId: j.model && j.model.id,
+      effort: j.effort && j.effort.level,
       cost: j.cost && j.cost.total_cost_usd,
     };
     const prev = this.info.get(id);
     this.info.set(id, info);
+    this.keepEffort(s, prev || {}, info);
     // You renamed it in Claude (/rename): use that name here too. Only a change counts, so a
     // rename made here that Claude hasn't picked up yet isn't undone by the old name.
     // At startup the last name Claude reported counts as a change, unless a rename made here is
@@ -592,6 +620,16 @@ class Sessions extends EventEmitter {
     // Usage from an old snapshot would be stamped as fresh: only live reports count.
     if (!initial && this.accounts.recordUsage(j.rate_limits)) this.emit('usage');
     if (JSON.stringify(prev) !== JSON.stringify(info)) this.emit('change');
+  }
+
+  keepEffort(s, before, { effort: level, modelId }) {
+    if (s.kind !== 'claude' || !EFFORT_LEVELS.includes(level)) return;
+    // WHY: Claude reports the level it really runs, which is lower than the chosen one on a model that lacks it.
+    // So only a change on the same model is the user's /effort.
+    const chosenInSession = before.effort && before.effort !== level && before.modelId === modelId;
+    const startEffort = s.startEffort && chosenInSession && !s.startEffortUnused ? level : s.startEffort;
+    if (level === s.lastEffort && startEffort === s.startEffort) return;
+    this.state.update(d => { const x = d.sessions.find(y => y.id === s.id); if (x) Object.assign(x, { lastEffort: level, startEffort }); });
   }
 
   /**
@@ -626,7 +664,12 @@ class Sessions extends EventEmitter {
     // xterm.js reports focus changes as input when Claude turns on focus reporting; that is not typing.
     const text = data.toString('latin1').replace(/\x1b\[[IO]/g, '');
     if (!text) return;
-    if (l) l.draft = draftAfter(l.draft, text);
+    if (l) {
+      const cut = l.cutReply || '';
+      const after = draftAfter(l.draft, cut + text, { continued: !!cut });
+      l.draft = after.draft;
+      l.cutReply = after.rest;
+    }
     if (!s || !l || s.kind !== 'claude' || !needsYou(l.state)) return;
     const esc = text === '\x1b';
     const answered = esc || text.includes('\r') || /^[1-9]$/.test(text);
@@ -959,4 +1002,4 @@ function alertKind(from, to) {
   return undefined;
 }
 
-module.exports = { Sessions, LINK_TTL_MS, alertKind, needsYou, applyAgentEvent };
+module.exports = { Sessions, EFFORT_LEVELS, LINK_TTL_MS, alertKind, needsYou, applyAgentEvent };

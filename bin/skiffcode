@@ -5,17 +5,27 @@
 #   skiffcode --tab [dir]    open in a normal browser tab instead of an app window
 #   skiffcode status | stop | restart | logs | url
 #   skiffcode new <repo> <branch> [-b|--base <ref>] [--name <session>] [--prompt <text>|-]
+#                 [--model <model>] [--effort <level>] [--no-claude] [--no-show] [--json]
 #                            worktree for <branch> (created if needed, from <ref>, e.g. origin/develop)
-#                            + a Claude session in it
-#   skiffcode claude <worktree> [--name <session>] [--prompt <text>|-]   new Claude session there
-#   skiffcode list [--json]  repos, worktrees and sessions (ctx: context used by a running Claude session)
+#                            + a Claude session in it (--no-claude: only the worktree)
+#   skiffcode claude <worktree> [--name <session>] [--prompt <text>|-]
+#                 [--model <model>] [--effort <level>] [--no-show] [--json]
+#                            new Claude session there
+#                            --no-show: don't show it in the open SkiffCode window
+#                            --model, --effort: kept with the session and used at each start;
+#                            levels: low, medium, high, xhigh, max
+#   skiffcode list [--json]  repos, worktrees and sessions (ctx: context used by a running Claude session);
+#                            --json also has the model and effort: in use now, and set for each start
 #   skiffcode stop <session> [--now]
 #                            stop one session (a Claude conversation stays resumable);
 #                            a busy Claude session only with --now
 #   skiffcode restart <session> [--now] [--fresh] [--prompt <text>|-]
+#                 [--model <model>] [--effort <level>]
 #                            restart a Claude session when it is free, or at once with --now;
 #                            a stopped session starts again. The prompt is sent once, on that start.
 #                            --fresh: start a new conversation in the same session
+#                            --model, --effort: replace the ones kept with the session;
+#                            without --effort it keeps its last level (--fresh: only one set here)
 #   skiffcode delete <session> [--now] [--yes]
 #                            stop a session, remove it and delete its Claude conversation (asks first);
 #                            a busy Claude session only with --now
@@ -210,7 +220,7 @@ open_url() { # url, app(1/0)
 cli() {
   local cmd="$1"; shift
   local -a pos=()
-  local base="" name="" prompt="" claude=1 show=1 json=0 now=0 yes=0 fresh=0 worktree="" branch=0 convs=0
+  local base="" name="" prompt="" claude=1 show=1 json=0 now=0 yes=0 fresh=0 worktree="" branch=0 convs=0 model="" effort=""
   while (($#)); do
     case "$1" in -b|--base|-n|--name|-p|--prompt) (($# >= 2)) || die "$1 needs a value" ;; esac
     case "$1" in
@@ -220,6 +230,13 @@ cli() {
       --name=*) name="${1#*=}"; shift ;;
       -p|--prompt) prompt="$2"; shift 2 ;;
       --prompt=*) prompt="${1#*=}"; shift ;;
+      --model|--model=*|--effort|--effort=*)
+        case "$cmd" in new|claude|restart) ;; *) die "unknown option: $1" ;; esac
+        local opt="${1%%=*}" val
+        if [[ "$1" == *=* ]]; then val="${1#*=}"; else val="${2:-}"; shift; fi
+        case "$val" in ''|-*) die "$opt needs a value" ;; esac
+        if [[ "$opt" == --model ]]; then model="$val"; else effort="$val"; fi
+        shift ;;
       --no-claude) claude=0; shift ;;
       --no-show) show=0; shift ;;
       --json) json=1; shift ;;
@@ -237,7 +254,7 @@ cli() {
         # A flag in its place means the value was forgotten
         case "$worktree" in ''|-*) die "--worktree needs a folder or a branch" ;; esac
         shift ;;
-      -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      -h|--help) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
       -*) die "unknown option: $1" ;;
       *) pos+=("$1"); shift ;;
     esac
@@ -252,7 +269,7 @@ cli() {
   ((branch == 0 && convs == 0)) || die "--branch and --conversations need --worktree"
   local dir="" session=""
   if [[ "$cmd" == stop || "$cmd" == restart || "$cmd" == delete ]]; then
-    [[ -n "${pos[0]:-}" ]] || die "usage: skiffcode $cmd <session> [--now]$([[ $cmd == restart ]] && echo ' [--fresh] [--prompt <text>|-]')$([[ $cmd == delete ]] && echo ' [--yes]')  (see: skiffcode list)"
+    [[ -n "${pos[0]:-}" ]] || die "usage: skiffcode $cmd <session> [--now]$([[ $cmd == restart ]] && echo ' [--fresh] [--prompt <text>|-] [--model <model>] [--effort <level>]')$([[ $cmd == delete ]] && echo ' [--yes]')  (see: skiffcode list)"
     session="${pos[0]}"
   elif [[ "$cmd" != list ]]; then
     [[ -n "${pos[0]:-}" ]] || die "usage: skiffcode $cmd <folder> …  (see: skiffcode --help)"
@@ -265,10 +282,10 @@ cli() {
     cli_delete "$session" "$yes" "$tty" "$json" "$now"
     return
   fi
-  SKIFFCODE_TOKEN="$(token)" CLI_CMD="$cmd" CLI_DIR="$dir" CLI_SESSION="$session" CLI_NOW="$now" CLI_FRESH="$fresh" CLI_BRANCH="${pos[1]:-}" CLI_BASE="$base" CLI_NAME="$name" CLI_PROMPT="$prompt" \
+  SKIFFCODE_TOKEN="$(token)" CLI_CMD="$cmd" CLI_DIR="$dir" CLI_SESSION="$session" CLI_NOW="$now" CLI_FRESH="$fresh" CLI_BRANCH="${pos[1]:-}" CLI_BASE="$base" CLI_NAME="$name" CLI_PROMPT="$prompt" CLI_MODEL="$model" CLI_EFFORT="$effort" \
   CLI_CLAUDE="$claude" CLI_SHOW="$show" CLI_JSON="$json" node -e '
     const e = process.env;
-    const args = { dir: e.CLI_DIR || undefined, branch: e.CLI_BRANCH || undefined, base: e.CLI_BASE || undefined, name: e.CLI_NAME || undefined, prompt: e.CLI_PROMPT || undefined, session: e.CLI_SESSION || undefined, now: e.CLI_NOW === "1", fresh: e.CLI_FRESH === "1", from: e.SKIFFCODE_SESSION_ID || undefined, claude: e.CLI_CLAUDE === "1", show: e.CLI_SHOW === "1" };
+    const args = { dir: e.CLI_DIR || undefined, branch: e.CLI_BRANCH || undefined, base: e.CLI_BASE || undefined, name: e.CLI_NAME || undefined, prompt: e.CLI_PROMPT || undefined, model: e.CLI_MODEL || undefined, effort: e.CLI_EFFORT || undefined, session: e.CLI_SESSION || undefined, now: e.CLI_NOW === "1", fresh: e.CLI_FRESH === "1", from: e.SKIFFCODE_SESSION_ID || undefined, claude: e.CLI_CLAUDE === "1", show: e.CLI_SHOW === "1" };
     fetch(`http://127.0.0.1:${process.argv[1]}/api/cli`, { method: "POST", headers: { "x-skiffcode-token": e.SKIFFCODE_TOKEN, "content-type": "application/json" }, body: JSON.stringify({ cmd: e.CLI_CMD, args }) })
       .then(r => r.json()).then(j => {
         if (!j.ok) { console.error("skiffcode: " + j.error); process.exit(1); }
@@ -401,7 +418,7 @@ case "${1:-}" in
   url) if [[ -n "${2:-}" && ! -d "$2" ]]; then die "not a folder: $2"; fi; start; url "${2:+$(cd "$2" && pwd -P)}"; echo; exit 0 ;;
   --tab) app=0; shift ;;
   --app) shift ;;
-  -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 # Sortable by time. BSD date prints a literal N for %N: use seconds padded to nanosecond width.

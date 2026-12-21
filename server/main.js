@@ -12,7 +12,7 @@ const git = require('./git');
 const fsops = require('./fsops');
 const search = require('./search');
 const { State } = require('./state');
-const { Sessions, LINK_TTL_MS } = require('./sessions');
+const { Sessions, EFFORT_LEVELS, LINK_TTL_MS } = require('./sessions');
 const { PtyClient, knownHostPids, procfs, psProcess } = require('./pty');
 const notify = require('./notify');
 const { Accounts, claudeBin } = require('./accounts');
@@ -1578,6 +1578,13 @@ function cliPrompt(prompt, from) {
   return `[skiffcode CLI prompt, ${by}, not typed by the user]\n\n${prompt}`;
 }
 
+function cliStartOptions(model, effort) {
+  if (model !== undefined && (typeof model !== 'string' || !/^[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]*$/.test(model))) throw new Error('--model needs a model name, e.g. opus');
+  // WHY: Claude only warns about an unknown level and then runs on its default.
+  if (effort !== undefined && !EFFORT_LEVELS.includes(effort)) throw new Error(`--effort must be one of: ${EFFORT_LEVELS.join(', ')}`);
+  return { startModel: model, startEffort: effort };
+}
+
 /** Why the CLI won't stop or delete this live Claude session without --now, or null. */
 function cliBusy(s, now, verb) {
   if (now || s.kind !== 'claude' || sessions.stateOf(s.id) === 'ended') return null;
@@ -1721,7 +1728,9 @@ async function removalPlan(repo, p, { from, now, withBranch, withConversations }
 /** Commands from the `skiffcode` launcher, for scripts and Claude skills. */
 const cli = {
   /** Worktree for <branch> in the repo at <dir> (created if needed) + a Claude session in it. */
-  async new({ dir, branch, base, name, prompt, from, claude = true, show = true }) {
+  async new({ dir, branch, base, name, prompt, from, model, effort, claude = true, show = true }) {
+    const start = cliStartOptions(model, effort);
+    if (!claude && (model || effort)) throw new Error('--model and --effort need a Claude session: leave out --no-claude');
     if (!dir || !branch) throw new Error('usage: skiffcode new <repo-dir> <branch> [-b|--base <ref>] [--name <session name>] [--prompt <text>]');
     const repo = await addRepo(dir);
     broadcast('state', snapshot());
@@ -1747,17 +1756,18 @@ const cli = {
       created = true;
     }
     let session = null;
-    if (claude) session = await sessions.create({ kind: 'claude', repoPath: repo.path, worktreePath: wt.path, branch: wt.branch, name, prompt: cliPrompt(prompt, from), ...TERM_SIZE });
+    if (claude) session = await sessions.create({ kind: 'claude', repoPath: repo.path, worktreePath: wt.path, branch: wt.branch, name, prompt: cliPrompt(prompt, from), ...start, ...TERM_SIZE });
     if (show) broadcast('open.worktree', { path: wt.path, repo: repo.path, session: session && session.id });
     return { repo: repo.path, worktree: wt.path, branch: wt.branch, created, session: session && { id: session.id, name: session.name } };
   },
   /** A new Claude session in an existing worktree (or repo folder). */
-  async claude({ dir, name, prompt, from, show = true }) {
+  async claude({ dir, name, prompt, from, model, effort, show = true }) {
+    const start = cliStartOptions(model, effort);
     if (!dir) throw new Error('usage: skiffcode claude <worktree-dir> [--name <session name>] [--prompt <text>]');
     const repo = await addRepo(dir);
     const root = rootOf(realpath(dir));
     const wt = (await worktreesOf(repo)).find(w => w.path === root) || { path: root };
-    const session = await sessions.create({ kind: 'claude', repoPath: repo.path, worktreePath: wt.path, branch: wt.branch, name, prompt: cliPrompt(prompt, from), ...TERM_SIZE });
+    const session = await sessions.create({ kind: 'claude', repoPath: repo.path, worktreePath: wt.path, branch: wt.branch, name, prompt: cliPrompt(prompt, from), ...start, ...TERM_SIZE });
     if (show) broadcast('open.worktree', { path: wt.path, repo: repo.path, session: session.id });
     return { repo: repo.path, worktree: wt.path, branch: wt.branch, session: { id: session.id, name: session.name } };
   },
@@ -1774,19 +1784,22 @@ const cli = {
    * Restarts a Claude session when it is free (or at once with `now`), or starts an ended one again.
    * With `fresh`, that start begins a new conversation in the same session.
    */
-  async restart({ session, now, prompt, fresh, from }) {
+  async restart({ session, now, prompt, fresh, from, model, effort }) {
+    const start = cliStartOptions(model, effort);
     const s = findSession(session);
     const text = cliPrompt(prompt, from);
     if (s.kind !== 'claude' && text) throw new Error('Only a Claude session takes a prompt');
     if (s.kind !== 'claude' && fresh) throw new Error('Only a Claude session has a conversation to start fresh');
+    if (s.kind !== 'claude' && (model || effort)) throw new Error('Only a Claude session takes a model or an effort level');
     if (sessions.stateOf(s.id) === 'ended') {
       sessions.setNextPrompt(s.id, text);
+      sessions.setStartOptions(s.id, start);
       if (fresh) sessions.setFreshStart(s.id);
       await sessions.resume(s.id, TERM_SIZE.cols, TERM_SIZE.rows);
       return { id: s.id, name: s.name, started: true, fresh: !!fresh };
     }
     if (s.kind !== 'claude') throw new Error('Only a Claude session can restart');
-    const r = await sessions.restartWhenFree(s.id, TERM_SIZE.cols, TERM_SIZE.rows, { now: !!now, prompt: text, fresh: !!fresh });
+    const r = await sessions.restartWhenFree(s.id, TERM_SIZE.cols, TERM_SIZE.rows, { now: !!now, prompt: text, fresh: !!fresh, ...start });
     return { ...r, id: s.id, name: s.name, fresh: !!fresh };
   },
   /**
@@ -1874,7 +1887,15 @@ const cli = {
   },
   /** Repos, worktrees and sessions, for scripts. A running Claude session has its context use, when known. */
   async list() {
-    const listed = s => ({ id: s.id, kind: s.kind, name: s.name, state: s.state, contextPct: s.kind === 'claude' && s.state !== 'ended' && typeof s.contextPct === 'number' ? s.contextPct : undefined });
+    const listed = s => {
+      const running = s.kind === 'claude' && s.state !== 'ended';
+      return {
+        id: s.id, kind: s.kind, name: s.name, state: s.state,
+        contextPct: running && typeof s.contextPct === 'number' ? s.contextPct : undefined,
+        model: running ? s.modelId : undefined, effort: running ? s.effort : undefined,
+        startModel: s.startModel, startEffort: s.startEffort,
+      };
+    };
     const out = [];
     for (const r of state.repos) {
       const wts = await worktreesOf(r).catch(() => []);

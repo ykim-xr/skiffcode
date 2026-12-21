@@ -386,17 +386,22 @@ function startServer() {
       ['a paste with an Enter inside', PASTE('line1\rline2'), true],
       ['arrows, Esc, function key and focus reports', ['\x1b[A\x1b[B', '\x1b', '\x1bOP\x1b[15~\x1b[I\x1b[O'], false],
       ['a bash-mode command and Enter', ['! gh run rerun 1', '\r'], false],
+      ['terminal replies (colour, version)', ['\x1b]11;rgb:1e1e/1e1e/1e1e\x07', '\x1b]10;rgb:ffff/ffff/ffff\x1b\\\x1bP>|xterm.js(5.5.0)\x1b\\'], false],
+      ['a long terminal reply', `\x1bP1$r${'0;'.repeat(500)}m\x1b\\`, false],
+      ['terminal replies cut in two', ['\x1b]11;rgb:1e1e/', '1e1e/1e1e\x07', '\x1bP>|xterm.js(5.5.0)\x1b', '\\'], false],
+      ['a cut reply whose end comes with the start of the next', ['\x1b]10;rgb:ffff/', 'ffff/ffff\x07\x1b]11;rgb:1e1e/', '1e1e/1e1e\x07'], false],
+      ['text after a terminal reply', '\x1b]11;rgb:1e1e/1e1e/1e1e\x07abc', true],
+      ['Alt+] and Alt+P, then text', ['\x1b]', '\x1bP', 'abc'], true],
+      ['text after a reply that never ends', ['\x1b]11;rgb:1e1e/', 'abc'], true],
     ];
     plan('SessionStart,Stop,hang');
     const ss = [];
     for (const [name] of cases) ss.push(await claudeIn(`draft-${ss.length}`, () => 'Stop'));
     for (const x of ss) await idleLongEnough(x);
-    for (const [i, [, input]] of cases.entries()) {
+    for (const [i, [name, input, draft]] of cases.entries()) {
       await c.call('term.open', { id: ss[i].id, cols: 80, rows: 24 });
       for (const chunk of [].concat(input)) c.input(ss[i].id, chunk);
-    }
-    await c.call('hello'); // the server handles messages in order: the input is in by now
-    for (const [i, [name, , draft]] of cases.entries()) {
+      // WHY: restart at once. The fake Claude dies of the Ctrl+C, and a session seen as ended can't restart.
       const r = await c.call('sessions.restart', { id: ss[i].id, cols: 80, rows: 24 });
       assert.deepEqual(r, draft ? { queued: true, reason: 'text is typed at its prompt' } : { restarted: true }, name);
     }
@@ -2392,6 +2397,113 @@ function startServer() {
     assert.deepEqual(qa.args.slice(0, 2), ['--session-id', record(q.id).claudeId]);
     assert.ok(!record(q.id).freshStart);
     await c.call('sessions.forget', { id: q.id });
+  });
+
+  await step('CLI: --model and --effort stay with the session and go to `claude` at each start; `list --json` shows them', async () => {
+    const cliEnv = { ...process.env, SKIFFCODE_APP: APP, SKIFFCODE_HOME: HOME, SKIFFCODE_PORT: String(PORT), CLAUDE_CONFIG_DIR: CLAUDE_HOME, SKIFFCODE_SESSION_ID: '' };
+    const run = (...a) => execFileSync(path.join(APP, 'bin', 'skiffcode'), a, { env: cliEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const fails = (...a) => { try { run(...a); } catch (e) { return String(e.stderr); } throw new Error(`skiffcode ${a.join(' ')} should fail`); };
+    const listed = id => JSON.parse(run('list', '--json')).flatMap(r => r.worktrees).flatMap(w => w.sessions).find(x => x.id === id);
+    const levels = id => { const { model, effort, startModel, startEffort } = listed(id); return { model, effort, startModel, startEffort }; };
+    const none = { model: undefined, effort: undefined, startModel: undefined, startEffort: undefined };
+    const lastValue = (args, opt) => args[args.lastIndexOf(opt) + 1];
+    const launchAfter = async (id, act) => {
+      const n = calls().length;
+      const out = act();
+      const { args } = await until(() => calls().slice(n).find(x => !id || x.env === id), 'launched');
+      return { out, args, model: lastValue(args, '--model'), effort: lastValue(args, '--effort') };
+    };
+    const { claudeArgs } = (await c.call('hello')).settings;
+    await c.call('settings.set', { claudeArgs: ['--model', 'haiku'] });
+    plan('SessionStart,Stop,hang');
+    const made = await launchAfter(null, () => JSON.parse(run('claude', wt, '--name', 'cli-level', '--model', 'opus', '--effort=low', '--prompt', 'x', '--no-show', '--json')));
+    await c.call('settings.set', { claudeArgs });
+    const { id } = made.out.session;
+    assert.deepEqual([made.model, made.effort], ['opus', 'low'], 'wins over the Extra arguments setting');
+    assert.deepEqual(made.args.slice(-2), ['--', fromTerminal('x')], 'the options come before the prompt');
+    assert.deepEqual(levels(id), { ...none, startModel: 'opus', startEffort: 'low' });
+    fs.writeFileSync(path.join(HOME, 'status', `${id}.statusline`), JSON.stringify({ model: { id: 'claude-opus-5-6', display_name: 'Opus 5.6' }, effort: { level: 'low' } }));
+    await until(() => levels(id).effort === 'low', 'status line read');
+    assert.equal(levels(id).model, 'claude-opus-5-6');
+    const plain = await launchAfter(id, () => run('restart', id, '--now'));
+    assert.deepEqual([plain.model, plain.effort], ['opus', 'low'], 'kept over a restart');
+    const changed = await launchAfter(id, () => run('restart', id, '--now', '--effort', 'high'));
+    assert.deepEqual([changed.model, changed.effort], ['opus', 'high'], 'only the given one is replaced');
+    assert.deepEqual(levels(id), { ...none, startModel: 'opus', startEffort: 'high' }, 'the old run’s level is not shown for the new one');
+    run('stop', id, '--now');
+    const again = await launchAfter(id, () => run('restart', id, '--model', 'sonnet'));
+    assert.deepEqual([again.model, again.effort], ['sonnet', 'high'], 'a stopped session starts with the new model');
+    assert.match(fails('restart', id, '--now', '--effort', 'hgih'), /--effort must be one of: low, medium, high, xhigh, max/);
+    assert.match(fails('restart', id, '--model', '--now'), /--model needs a value/);
+    assert.match(fails('stop', id, '--model', 'opus'), /unknown option: --model/);
+    assert.equal(levels(id).startEffort, 'high', 'a refused call changes nothing');
+    const made2 = await launchAfter(null, () => JSON.parse(run('new', repo, 'feat/level', '--model', 'opus', '--effort', 'max', '--no-show', '--json')));
+    assert.deepEqual([made2.model, made2.effort], ['opus', 'max']);
+    assert.match(fails('new', repo, 'feat/level', '--no-claude', '--model', 'opus'), /leave out --no-claude/);
+    const shell = await c.call('sessions.create', { kind: 'shell', worktreePath: wt, cols: 80, rows: 24 });
+    assert.match(fails('restart', shell.id, '--model', 'opus'), /Only a Claude session takes a model/);
+    for (const x of [id, made2.out.session.id, shell.id]) await c.call('sessions.forget', { id: x });
+  });
+
+  await step('a restart keeps the last effort level Claude reported; a new value or a new conversation replaces it', async () => {
+    const run = (...a) => execFileSync(path.join(APP, 'bin', 'skiffcode'), a, { env: { ...process.env, SKIFFCODE_APP: APP, SKIFFCODE_HOME: HOME, SKIFFCODE_PORT: String(PORT), CLAUDE_CONFIG_DIR: CLAUDE_HOME, SKIFFCODE_SESSION_ID: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const efforts = args => args.filter((_, i) => args[i - 1] === '--effort');
+    const s = await claudeIn('keep-effort', () => 'Stop');
+    const report = async level => {
+      fs.writeFileSync(path.join(HOME, 'status', `${s.id}.statusline`), JSON.stringify({ effort: { level } }));
+      await until(async () => (await getSession(s.id)).effort === level, `${level} read`);
+    };
+    const restart = async (...flags) => {
+      plan('SessionStart,UserPromptSubmit,Stop,hang');
+      const n = calls().length;
+      run('restart', s.id, '--now', ...flags);
+      return (await until(() => calls().slice(n).find(x => x.env === s.id), 'launched')).args;
+    };
+    await report('max');
+    const kept = await restart();
+    assert.equal(kept[0], '--resume');
+    assert.deepEqual(efforts(kept), ['max']);
+    assert.deepEqual(efforts(await restart()), ['max'], 'also when the new run reported nothing yet');
+    const moved = await restart('--model', 'opus', '--effort', 'xhigh');
+    assert.deepEqual([moved[0], moved[1]], ['--resume', kept[1]], 'the conversation goes on');
+    assert.equal(moved[moved.indexOf('--model') + 1], 'opus');
+    assert.deepEqual(efforts(moved), ['xhigh']);
+    await report('high');
+    assert.deepEqual(efforts(await restart()), ['xhigh'], 'a first report is not a change by the user');
+    await report('xhigh');
+    await report('low');
+    assert.deepEqual(efforts(await restart()), ['low'], '/effort in the session replaces the level set from the CLI');
+    await c.call('sessions.forget', { id: s.id });
+    for (const [name, flags, expected] of [
+      ['queued-new', ['--effort', 'max'], 'max'],
+      ['queued-plain', [], 'medium'],
+    ]) {
+      const q = await claudeIn(name, hold => `WaitFile:${hold},Stop`);
+      run('restart', q.id, '--now', '--effort', 'high');
+      await until(async () => (await getSession(q.id)).state === 'working', 'working');
+      const say = async (level, id = 'm1') => {
+        fs.writeFileSync(path.join(HOME, 'status', `${q.id}.statusline`), JSON.stringify({ model: { id }, effort: { level } }));
+        await until(async () => { const x = await getSession(q.id); return x.effort === level && x.modelId === id; }, `${level} read`);
+      };
+      await say('high');
+      await say('low', 'm2');
+      assert.equal((await getSession(q.id)).startEffort, 'high', 'a level that changes with the model is not /effort');
+      assert.match(run('restart', q.id, ...flags), /restarts when it is free/);
+      await say('medium', 'm2');
+      plan('SessionStart,Stop,hang');
+      const before = calls().length;
+      fs.writeFileSync(q.hold, '');
+      const { args } = await until(() => calls().slice(before).find(x => x.env === q.id), 'restarted once free', 20_000);
+      assert.deepEqual(efforts(args), [expected], name);
+      await c.call('sessions.forget', { id: q.id });
+    }
+    const f = await claudeIn('fresh-effort', () => 'Stop');
+    fs.writeFileSync(path.join(HOME, 'status', `${f.id}.statusline`), JSON.stringify({ effort: { level: 'max' } }));
+    await until(async () => (await getSession(f.id)).effort === 'max', 'max read');
+    const n = calls().length;
+    run('restart', f.id, '--now', '--fresh');
+    assert.deepEqual(efforts((await until(() => calls().slice(n).find(x => x.env === f.id), 'launched')).args), [], 'a new conversation starts on the default');
+    await c.call('sessions.forget', { id: f.id });
   });
 
   // ---- `skiffcode delete --worktree`: a repo with a remote, `ign/` ignored, main pushed
