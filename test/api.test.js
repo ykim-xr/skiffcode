@@ -15,7 +15,8 @@ const APP = path.resolve(__dirname, '..');
 // macOS's default tmpdir makes pty socket paths longer than its 104-byte limit
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(process.platform === 'darwin' ? '/tmp' : os.tmpdir(), 'skiffcode-api-')));
 const HOME = path.join(tmp, 'home');
-const PORT = 3600 + Math.floor(Math.random() * 300);
+// WHY: fetch and WebSocket refuse port 3659 (on the web standard's blocked list), so the range starts above it.
+const PORT = 3660 + Math.floor(Math.random() * 240);
 const sh = (cmd, cwd) => execFileSync('bash', ['-c', cmd], { cwd, encoding: 'utf8' });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function until(fn, what, ms = 8000) {
@@ -2414,11 +2415,12 @@ function startServer() {
       return { out, args, model: lastValue(args, '--model'), effort: lastValue(args, '--effort') };
     };
     const { claudeArgs } = (await c.call('hello')).settings;
-    await c.call('settings.set', { claudeArgs: ['--model', 'haiku'] });
+    await c.call('settings.set', { values: { claudeArgs: ['--model', 'haiku'] } });
     plan('SessionStart,Stop,hang');
     const made = await launchAfter(null, () => JSON.parse(run('claude', wt, '--name', 'cli-level', '--model', 'opus', '--effort=low', '--prompt', 'x', '--no-show', '--json')));
-    await c.call('settings.set', { claudeArgs });
+    await c.call('settings.set', { values: { claudeArgs } });
     const { id } = made.out.session;
+    assert.ok(made.args.includes('haiku'), 'the setting is passed too');
     assert.deepEqual([made.model, made.effort], ['opus', 'low'], 'wins over the Extra arguments setting');
     assert.deepEqual(made.args.slice(-2), ['--', fromTerminal('x')], 'the options come before the prompt');
     assert.deepEqual(levels(id), { ...none, startModel: 'opus', startEffort: 'low' });
