@@ -4,6 +4,8 @@ window.Terminal = class {
   constructor(o) { this.o = o; this.options = { ...o }; this.cols = 100; this.rows = 30; this.modes = { bracketedPasteMode: false }; this.text = ''; this.dec = new TextDecoder(); }
   loadAddon(a) { a.activate && a.activate(this); }
   open(el) { this.pre = document.createElement('pre'); this.pre.className = 'stub-term'; this.pre.style.cssText = 'margin:0;color:#ccc;white-space:pre-wrap;height:100%;overflow:auto'; this.pre.tabIndex = 0; el.append(this.pre);
+    // like xterm: a program that captures the mouse gets the button presses
+    this.pre.addEventListener('mousedown', e => { const m = this.modes.mouseTrackingMode; if (m && m !== 'none') this._d && this._d(`\x1b[<${e.button};1;1M`); });
     // like xterm's textarea: a paste event goes to the terminal as text
     this.pre.addEventListener('paste', e => { const t = e.clipboardData && e.clipboardData.getData('text/plain'); if (t) { e.preventDefault(); this.paste(t); } });
     this.pre.addEventListener('keydown', e => { if (this.kh && this.kh(e) === false) return; if (e.key.length === 1) this._d && this._d(e.key); else if (e.key === 'Enter') this._d && this._d('\r'); e.preventDefault(); }); }

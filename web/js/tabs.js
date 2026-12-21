@@ -431,6 +431,15 @@ export class TerminalTab extends Tab {
       e.stopPropagation();
       void this.pasteText(text);
     }, true);
+    // WHY: a program that captures the mouse (Claude's fullscreen view) pastes on right-click itself, a second time.
+    this.host.addEventListener('mousedown', e => {
+      const tracking = this.term.modes && this.term.modes.mouseTrackingMode;
+      if (e.button !== 2 || !tracking || tracking === 'none') return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.ws.focusPane(this.pane);
+      this.term.focus();
+    }, true);
     // Right-click, like Windows Terminal and Orca: copies the selection, or pastes when nothing is selected.
     this.host.addEventListener('contextmenu', e => {
       e.preventDefault();

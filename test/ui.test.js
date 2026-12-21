@@ -1031,6 +1031,20 @@ const G = {};
     await page.evaluate(() => navigator.clipboard.writeText('echo pasted-$((6*7))'));
     await page.click(host, { button: 'right' });
     await page.waitForFunction(() => (window.skiffcode.active.activeTab.term.text || '').includes('echo pasted-$((6*7))'));
+    // a program that captures the mouse never gets the right button: it would paste a second time
+    const sent = await page.evaluate(async sel => {
+      const { term } = window.skiffcode.active.activeTab;
+      const data = [];
+      const send = term._d;
+      term._d = d => data.push(d);
+      term.modes.mouseTrackingMode = 'any';
+      const target = document.querySelector(`${sel} .stub-term`);
+      for (const button of [2, 0]) target.dispatchEvent(new MouseEvent('mousedown', { button, bubbles: true, cancelable: true }));
+      delete term.modes.mouseTrackingMode;
+      term._d = send;
+      return data;
+    }, shellSel);
+    assert.deepEqual(sent, ['\x1b[<0;1;1M'], 'only the left button reaches the program');
     await page.evaluate(() => { const t = window.skiffcode.active.activeTab; t.term.select('via-ctrl-c'); t.term.focus(); });
     await page.keyboard.press('Control+c');
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'via-ctrl-c');
