@@ -60,6 +60,7 @@ class Sessions extends EventEmitter {
     this.accounts = accounts;
     this.info = new Map(); // id -> { contextPct, model, cost } from Claude's status line
     this.agents = new Map(); // id -> { offset, rest, list } subagents, from the agent hook log
+    this.limits = new Map(); // id -> the usage limits its last status line held, as JSON
     this.busy = new Set(); // sessions with a command running (a shell's command, or a Bash command Claude started)
     this.outWatch = new Map(); // id -> PtyClient listening to a Claude session's output (to notice Esc interrupts)
     this.inflight = new Map(); // id -> the launch or resume under way
@@ -444,6 +445,7 @@ class Sessions extends EventEmitter {
   forgetRecord(id) {
     this.removeStatus(id);
     this.info.delete(id);
+    this.limits.delete(id);
     this.agents.delete(id);
     for (const ext of ['.prompted', '.edited', '.statusline', '.agents', '.peers', '.title']) fs.rmSync(path.join(this.statusDir, id + ext), { force: true });
     for (const ext of ['.log', '.log.tmp', '.sock.exit']) fs.rmSync(path.join(this.ptyDir, id + ext), { force: true });
@@ -617,9 +619,18 @@ class Sessions extends EventEmitter {
       }
       l.claudeName = cname;
     }
-    // Usage from an old snapshot would be stamped as fresh: only live reports count.
-    if (!initial && this.accounts.recordUsage(j.rate_limits)) this.emit('usage');
+    if (this.newLimits(id, j.rate_limits) && !initial && this.accounts.recordUsage(j.rate_limits)) this.emit('usage');
     if (JSON.stringify(prev) !== JSON.stringify(info)) this.emit('change');
+  }
+
+  // WHY: Claude repeats the limits of the session's own last reply each time it redraws the status line. From an idle
+  // session they are old, or another login's, and must not replace what a busier session reported since.
+  newLimits(id, limits) {
+    if (!limits) return false;
+    const text = JSON.stringify(limits);
+    if (text === this.limits.get(id)) return false;
+    this.limits.set(id, text);
+    return true;
   }
 
   keepEffort(s, before, { effort: level, modelId }) {

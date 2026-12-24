@@ -26,12 +26,20 @@ function readJson(file) {
 /** A claude.ai login (.credentials.json) with both tokens, else undefined. */
 function oauthOf(creds) {
   const o = creds && creds.claudeAiOauth;
-  return o && typeof o.accessToken === 'string' && typeof o.refreshToken === 'string' ? o : undefined;
+  return o && typeof o.accessToken === 'string' && typeof o.refreshToken === 'string' && o.accessToken && o.refreshToken ? o : undefined;
 }
 
 /** Who a login is: the Claude account in one organization. */
 function identity(acct) {
   return acct && acct.accountUuid ? `${acct.accountUuid}/${acct.organizationUuid || ''}` : undefined;
+}
+
+// WHY: Claude's two files can disagree for a while: /login writes them one after the other, and a session still
+// on the old login can put its tokens back. The ids next to the tokens say whose they are.
+const tokenOwner = o => (o && o.organizationUuid ? identity(o) : undefined);
+function detailsFor(o, acct) {
+  const who = tokenOwner(o);
+  return !who || who === identity(acct) ? acct : { accountUuid: o.accountUuid, organizationUuid: o.organizationUuid };
 }
 
 const sha = s => crypto.createHash('sha256').update(String(s)).digest('hex');
@@ -103,7 +111,8 @@ class Accounts {
     } catch { /* none yet */ }
     this.info = new Map(); // id -> { email, org, plan, identity } from its saved login
     this.version = 0; // bumped when saved logins change, so the in-use account is worked out again
-    this.current = { key: null, inUse: null, login: null };
+    this.current = { key: null, inUse: null, login: null, who: undefined };
+    this.checked = undefined; // what checkLogin() saw last: { key, shown, who }
     this.pending = new Map(); // scratch sign-in folder -> { name, at }
     this.queue = Promise.resolve(); // switches run one at a time
     this.onSaved = () => {};
@@ -134,17 +143,17 @@ class Accounts {
     if (!this.info.has(id)) {
       const acct = readJson(path.join(this.slot(id), 'account.json'));
       const o = oauthOf(readJson(path.join(this.slot(id), 'credentials.json')));
-      this.info.set(id, { email: acct && acct.emailAddress, org: acct && acct.organizationName, plan: o && o.subscriptionType, identity: identity(acct) });
+      this.info.set(id, { email: acct && acct.emailAddress, org: acct && acct.organizationName, plan: o && o.subscriptionType, expiresAt: o && o.refreshTokenExpiresAt, identity: identity(acct) });
     }
     return this.info.get(id);
   }
 
-  /** For the UI: [{ id, name, email, org, plan, inUse }]. */
+  /** For the UI: [{ id, name, email, org, plan, expired, inUse }]. */
   list() {
     const inUse = this.inUseId();
     return this.records().map(a => {
       const i = this.infoOf(a.id);
-      return { id: a.id, name: a.name, email: i.email, org: i.org, plan: i.plan, inUse: a.id === inUse };
+      return { id: a.id, name: a.name, email: i.email, org: i.org, plan: i.plan, expired: !!(i.expiresAt && i.expiresAt < Date.now()), inUse: a.id === inUse };
     });
   }
 
@@ -167,14 +176,15 @@ class Accounts {
     if (key === this.current.key) return this.current.inUse;
     const o = oauthOf(readJson(cred));
     const g = readJson(global);
-    const acct = g && g.oauthAccount;
+    const written = g && g.oauthAccount;
+    const acct = detailsFor(o, written);
     const inUse = o ? this.ownerOf(o, acct) : null;
     const login = o ? {
       email: acct && acct.emailAddress, org: acct && acct.organizationName, plan: o.subscriptionType,
       saved: !!inUse, expired: !!(o.refreshTokenExpiresAt && o.refreshTokenExpiresAt < Date.now()),
     } : null;
     // A half-written .claude.json is read again next time
-    this.current = { key: g || !fs.existsSync(global) ? key : null, inUse, login };
+    this.current = { key: g || !fs.existsSync(global) ? key : null, inUse, login, who: o ? identity(acct) : undefined, agreed: acct === written };
     return inUse;
   }
 
@@ -185,24 +195,72 @@ class Accounts {
     const g = readJson(global);
     const acct = g && g.oauthAccount;
     const login = acct ? { email: acct.emailAddress, org: acct.organizationName, plan: undefined, saved: false, expired: false } : null;
-    this.current = { key: g || !fs.existsSync(global) ? key : null, inUse: null, login };
+    this.current = { key: g || !fs.existsSync(global) ? key : null, inUse: null, login, who: identity(acct), agreed: true };
     return null;
   }
 
   /**
-   * Which saved account a login in the shared folder belongs to: the one SkiffCode last wrote there (same
-   * tokens, or Claude refreshed them and oauthAccount is still what that switch wrote), else by identity.
+   * Which saved account a login in the shared folder belongs to: by the ids kept with the tokens. Without them, the
+   * one SkiffCode last wrote there (same tokens, or Claude refreshed them and oauthAccount is still what that switch
+   * wrote), else by oauthAccount.
    */
   ownerOf(o, acct) {
     const last = readJson(this.lastSwitchFile);
     const who = identity(acct);
-    if (last && this.has(last.id)) {
+    if (!tokenOwner(o) && last && this.has(last.id)) {
       if (last.sha === sha(o.refreshToken)) return last.id;
       if (who && last.identity === who) return last.id;
     }
     if (!who) return null;
     const a = this.records().find(r => this.infoOf(r.id).identity === who);
     return a ? a.id : null;
+  }
+
+  /**
+   * For a timer: notices what happened outside SkiffCode, a /login or Claude refreshing its tokens.
+   * Returns { changed (show it), switched (another login than before), unsaved }.
+   */
+  checkLogin() {
+    const inUse = this.inUseId();
+    const { key, login, who, agreed } = this.current;
+    const before = this.checked;
+    if (before && key !== null && key === before.key) return { changed: false, switched: false, unsaved: false };
+    const shown = JSON.stringify([inUse, login]);
+    const settled = !!(who && login && agreed);
+    this.checked = { key, shown, who: settled || !before ? who : before.who };
+    if (settled && this.usage.current && this.usage.current.who !== who) delete this.usage.current;
+    try { if (inUse) this.keepFresh(inUse); } catch (e) { console.error(`skiffcode: couldn't update a saved login: ${e.message}`); }
+    return {
+      changed: !before || shown !== before.shown,
+      switched: !!before && settled && who !== before.who,
+      unsaved: !!login && !login.saved && !this.mac,
+    };
+  }
+
+  /** Claude replaces its tokens every few hours, and the replaced ones stop working: bring the saved copy up to date. */
+  keepFresh(id) {
+    const o = oauthOf(readJson(this.sharedCredentialsFile()));
+    const g = readJson(globalConfigFile());
+    const who = tokenOwner(o);
+    if (!who || who !== identity(g && g.oauthAccount) || who !== this.infoOf(id).identity) return;
+    const saved = this.savedTokens(id);
+    if (JSON.stringify(saved) !== JSON.stringify(o) && !this.hasNewer(id, o)) this.saveLogin(o, g.oauthAccount, { id });
+  }
+
+  savedTokens(id) {
+    return oauthOf(readJson(path.join(this.slot(id), 'credentials.json')));
+  }
+
+  /** Whether the saved copy is a later sign-in of the same login than `o`: Add account can make one while an old login is in use. */
+  hasNewer(id, o) {
+    const saved = this.savedTokens(id);
+    return !!saved && tokenOwner(saved) === tokenOwner(o) && saved.expiresAt > o.expiresAt;
+  }
+
+  /** The current token works, so usage can be read without waiting for Claude to replace it. */
+  tokenValid() {
+    const o = oauthOf(readJson(this.sharedCredentialsFile()));
+    return !!o && !(o.expiresAt < Date.now());
   }
 
   uniqueName(base) {
@@ -264,8 +322,9 @@ class Accounts {
     const o = oauthOf(readJson(this.sharedCredentialsFile()));
     if (!o) throw new Error('No Claude login to save');
     const g = readJson(globalConfigFile());
-    const acct = g && g.oauthAccount;
+    const acct = detailsFor(o, g && g.oauthAccount);
     const owner = this.ownerOf(o, acct);
+    if (!owner && acct !== (g && g.oauthAccount)) throw new Error('Claude is still finishing a sign-in. Try again in a moment.');
     return this.saveLogin(o, owner ? undefined : acct, { id: owner || undefined, name: String(name || '').trim() || undefined });
   }
 
@@ -296,12 +355,13 @@ class Accounts {
 
   /** The saved login to switch to: { t (claudeAiOauth), acct (oauthAccount) }, or a reason it can't be used. */
   switchTarget(id) {
-    const t = oauthOf(readJson(path.join(this.slot(id), 'credentials.json')));
+    const t = this.savedTokens(id);
     if (!t) throw new Error('That saved login can’t be read. Add it again.');
     if (t.refreshTokenExpiresAt && t.refreshTokenExpiresAt < Date.now()) throw new Error('That saved login has expired. Add it again.');
     // Without it the old oauthAccount would stay, and the next switch would save these tokens under it
     const acct = readJson(path.join(this.slot(id), 'account.json'));
     if (!identity(acct)) throw new Error('That saved login has no account details. Add it again.');
+    if (tokenOwner(t) && tokenOwner(t) !== identity(acct)) throw new Error('That saved login belongs to another account. Add it again.');
     return { t, acct };
   }
 
@@ -327,9 +387,9 @@ class Accounts {
       const cur = readJson(credFile);
       const o = oauthOf(cur);
       if (o) {
-        const acct = g && g.oauthAccount;
+        const acct = detailsFor(o, g && g.oauthAccount);
         const owner = this.ownerOf(o, acct);
-        this.saveLogin(o, owner ? undefined : acct, { id: owner || undefined });
+        if (!owner || !this.hasNewer(owner, o)) this.saveLogin(o, owner ? undefined : acct, { id: owner || undefined });
       }
       // Read again: when the login in use was this account, the save above holds its newest tokens
       const { t, acct: targetAcct } = this.switchTarget(id);
@@ -479,6 +539,7 @@ class Accounts {
     const next = { fiveHour: pick(rateLimits.five_hour), weekly: pick(rateLimits.seven_day), at: Date.now() };
     if (!next.fiveHour && !next.weekly) return false;
     const id = this.inUseId() || 'current';
+    if (id === 'current') next.who = this.current.who;
     const prev = this.usage[id];
     this.usage[id] = next;
     const changed = !prev || JSON.stringify({ ...prev, at: 0 }) !== JSON.stringify({ ...next, at: 0 });
@@ -488,13 +549,17 @@ class Accounts {
 
   /**
    * Read an account's 5-hour and weekly usage from Anthropic with its token. Never refreshes or writes a
-   * token, and never puts it in an error.
+   * token, and never puts it in an error. The id 'current' is the login in use when it isn't saved.
    */
   async refreshUsage(id) {
-    if (!this.has(id)) throw new Error('Unknown account');
-    const file = id === this.inUseId() ? this.sharedCredentialsFile() : path.join(this.slot(id), 'credentials.json');
+    const inUse = this.inUseId();
+    const unsaved = id === 'current' && !inUse && !this.mac;
+    if (!unsaved && !this.has(id)) throw new Error('Unknown account');
+    const { who } = this.current;
+    const file = unsaved || id === inUse ? this.sharedCredentialsFile() : path.join(this.slot(id), 'credentials.json');
     const o = oauthOf(readJson(file));
     if (!o) throw new Error('That saved login can’t be read. Add it again.');
+    if (!unsaved && tokenOwner(o) && tokenOwner(o) !== this.infoOf(id).identity) throw new Error('That saved login belongs to another account. Add it again.');
     if (o.expiresAt && o.expiresAt < Date.now()) throw new Error('The sign-in token has expired. Use this account in a session to refresh it.');
     let res;
     try {
@@ -512,8 +577,9 @@ class Accounts {
     }
     let j;
     try { j = await res.json(); } catch { throw new Error('Couldn’t read usage (unexpected reply).'); }
+    if (unsaved && (this.inUseId() || this.current.who !== who)) throw new Error('The Claude login changed meanwhile. Try again.');
     const pick = w => (w && typeof w.utilization === 'number' ? { used: w.utilization, resetsAt: Date.parse(w.resets_at) || null } : undefined);
-    this.usage[id] = { fiveHour: pick(j.five_hour), weekly: pick(j.seven_day), at: Date.now() };
+    this.usage[id] = { fiveHour: pick(j.five_hour), weekly: pick(j.seven_day), at: Date.now(), ...(unsaved ? { who } : {}) };
     this.saveUsage();
     return this.usage[id];
   }

@@ -1342,7 +1342,7 @@ function startServer() {
     assert.equal(h.accounts.length, 1);
     const A = h.accounts[0];
     assert.match(A.id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-    assert.deepEqual({ ...A, id: undefined }, { id: undefined, name: 'Client A', email: 'alpha@example.test', org: 'Org alpha', plan: 'max', inUse: false });
+    assert.deepEqual({ ...A, id: undefined }, { id: undefined, name: 'Client A', email: 'alpha@example.test', org: 'Org alpha', plan: 'max', expired: false, inUse: false });
     assert.equal(c.last('toast')?.data.text, 'Saved Client A');
     assert.equal(fmode(slot(A.id)), 0o700);
     for (const f of ['credentials.json', 'account.json']) assert.equal(fmode(path.join(slot(A.id), f)), 0o600, f);
@@ -1645,6 +1645,84 @@ function startServer() {
     assert.equal(snap.account, undefined);
     await c.call('sessions.forget', { id: s2.id });
     assert.equal(calls()[0].configDir, CLAUDE_HOME, 'your CLAUDE_CONFIG_DIR is kept');
+  });
+
+  await step('usage: a session that repeats its old limits never replaces newer ones from another session', async () => {
+    const id = MAC ? 'current' : (await c.call('hello')).accounts.find(a => a.inUse).id;
+    const [idle, busy] = [await claudeIn('limits-idle', () => 'Stop'), await claudeIn('limits-busy', () => 'Stop')];
+    const resets_at = Math.floor(Date.now() / 1000) + 7200;
+    let cost = 0;
+    const report = async (s, used) => {
+      cost++;
+      fs.writeFileSync(path.join(HOME, 'status', `${s.id}.statusline`), JSON.stringify({ cost: { total_cost_usd: cost }, rate_limits: { five_hour: { used_percentage: used, resets_at }, seven_day: { used_percentage: 3, resets_at } } }));
+      await until(async () => (await getSession(s.id)).cost === cost, 'status line read');
+      return (await c.call('hello')).usage[id].fiveHour.used;
+    };
+    assert.equal(await report(idle, 24), 24);
+    assert.equal(await report(busy, 28), 28);
+    assert.equal(await report(idle, 24), 28, 'a repeat is not news');
+    assert.equal(await report(idle, 31), 31, 'a new reply is');
+    for (const s of [idle, busy]) await c.call('sessions.forget', { id: s.id });
+  });
+
+  await switchingStep('accounts: a /login outside SkiffCode is noticed, its usage is read, and its saved copy stays up to date', async () => {
+    const kept = [fs.readFileSync(SHARED_CRED), fs.readFileSync(SHARED_GLOBAL)];
+    const tokens = (who, n) => ({ claudeAiOauth: { ...login(`${who}-${n}`).claudeAiOauth, accountUuid: `acct-${who}`, organizationUuid: `org-${who}` } });
+    const saved = id => readJ(path.join(slot(id), 'credentials.json')).claudeAiOauth.refreshToken;
+    const account = async email => (await c.call('hello')).accounts.find(a => a.email === email);
+    const signIn = (who, n) => {
+      fs.writeFileSync(SHARED_CRED, JSON.stringify(tokens(who, n)));
+      fs.writeFileSync(SHARED_GLOBAL, JSON.stringify({ ...readJ(SHARED_GLOBAL), oauthAccount: oauthOf(who) }));
+    };
+    await sleep(2100); // the timer has seen the login of the steps before
+    usageReqs.length = 0;
+    signIn('zed', 1);
+    const seen = await until(() => c.events.find(e => e.event === 'login.unsaved' && e.data.email === 'zed@example.test'), 'a new login is offered for saving');
+    assert.ok(!JSON.stringify(seen).includes('rt-zed'), 'no token is sent to the page');
+    await until(() => usageReqs.some(r => r.headers.authorization === 'Bearer at-zed-1'), 'its usage is asked for at once');
+    await until(() => c.last('usage')?.data.current?.fiveHour?.used === 69, 'and shown');
+    const { id: Z } = await c.call('accounts.saveCurrent', { name: 'Zed' });
+    // Claude replaces its tokens
+    fs.writeFileSync(SHARED_CRED, JSON.stringify(tokens('zed', 2)));
+    await until(() => saved(Z) === 'rt-zed-2', 'the saved copy follows');
+    // /login to another one: the first can still be switched back to
+    signIn('yan', 1);
+    await until(async () => (await c.call('hello')).currentLogin.email === 'yan@example.test', 'yan signed in');
+    const { id: Y } = await c.call('accounts.saveCurrent', { name: 'Yan' });
+    await c.call('accounts.use', { id: Z });
+    assert.equal(readJ(SHARED_CRED).claudeAiOauth.refreshToken, 'rt-zed-2');
+    // a session still on Yan puts its tokens back while .claude.json says Zed
+    fs.writeFileSync(SHARED_CRED, JSON.stringify(tokens('yan', 2)));
+    await until(async () => (await account('yan@example.test')).inUse, 'the tokens say who is signed in');
+    await sleep(2100);
+    assert.deepEqual([saved(Z), saved(Y)], ['rt-zed-2', 'rt-yan-1'], 'nothing is saved while the files disagree');
+    await c.call('accounts.use', { id: Z });
+    assert.deepEqual([saved(Z), saved(Y)], ['rt-zed-2', 'rt-yan-2'], 'a switch saves them under their own account');
+    // a newer sign-in saved for the login in use is not replaced by the older tokens Claude still has
+    const newer = tokens('zed', 3);
+    newer.claudeAiOauth.expiresAt += 3600e3;
+    fs.writeFileSync(path.join(slot(Z), 'credentials.json'), JSON.stringify(newer));
+    fs.writeFileSync(SHARED_CRED, JSON.stringify(tokens('zed', 2)));
+    await sleep(2300);
+    assert.equal(saved(Z), 'rt-zed-3', 'not by the timer');
+    await c.call('accounts.use', { id: Y });
+    assert.equal(saved(Z), 'rt-zed-3', 'nor by a switch');
+    // a saved login that holds another account's tokens is refused
+    fs.writeFileSync(path.join(slot(Z), 'credentials.json'), JSON.stringify(tokens('yan', 9)));
+    await assert.rejects(c.call('accounts.use', { id: Z }), /belongs to another account\. Add it again\./);
+    await assert.rejects(c.call('accounts.refreshUsage', { id: Z }), /belongs to another account/);
+    assert.equal(saved(Y), 'rt-yan-2');
+    // switched to a login whose token has expired: its usage is read once Claude has replaced the token
+    const old = tokens('zed', 4);
+    old.claudeAiOauth.expiresAt = Date.now() - 1000;
+    fs.writeFileSync(path.join(slot(Z), 'credentials.json'), JSON.stringify(old));
+    await c.call('accounts.use', { id: Z });
+    fs.writeFileSync(SHARED_CRED, JSON.stringify(tokens('zed', 5)));
+    await until(() => usageReqs.some(r => r.headers.authorization === 'Bearer at-zed-5'), 'asked with the new token');
+    assert.ok(!usageReqs.some(r => r.headers.authorization === 'Bearer at-zed-4'), 'never with the expired one');
+    fs.writeFileSync(SHARED_CRED, kept[0]);
+    fs.writeFileSync(SHARED_GLOBAL, kept[1]);
+    for (const id of [Z, Y]) await c.call('accounts.remove', { id });
   });
 
   await switchingStep('Add account runs a Claude command whose path has spaces', async () => {

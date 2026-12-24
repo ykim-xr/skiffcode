@@ -10,15 +10,21 @@ on('usage', u => {
   notify();
 });
 
+on('login.unsaved', login => {
+  const who = login.email || login.org || 'another account';
+  toast(`Signed in as ${who}. Save this login to switch back to it with one click?`, {
+    key: 'login', icon: 'claude', timeout: 30_000,
+    actions: [{ label: 'Save', action: () => void call('accounts.saveCurrent', { name: login.org || login.email }).then(a => toast(`Saved ${a.name}`), e => toast(e.message, { kind: 'error' })) }],
+  });
+});
+
 export function inUseAccount() {
   return store.accounts.find(a => a.inUse);
 }
 
-/** Usage of the login in use: under its account, or "current" when it isn't saved. */
-function currentUsage() {
-  const a = inUseAccount();
-  return (store.usage || {})[a ? a.id : 'current'];
-}
+/** Usage of the login in use is kept under its account, or "current" when it isn't saved. */
+const usageId = () => (inUseAccount() || { id: 'current' }).id;
+const currentUsage = () => (store.usage || {})[usageId()];
 
 /** On macOS Claude keeps its login in the Keychain, which SkiffCode leaves alone: no switching there. */
 const noSwitching = () => store.platform === 'darwin';
@@ -73,16 +79,16 @@ function meter(label, w) {
 const refreshing = new Set();
 
 async function refreshInUse() {
-  const a = inUseAccount();
-  if (!a || refreshing.has(a.id)) return;
-  refreshing.add(a.id);
+  const id = usageId();
+  if (refreshing.has(id)) return;
+  refreshing.add(id);
   notify();
   try {
-    await call('accounts.refreshUsage', { id: a.id });
+    await call('accounts.refreshUsage', { id });
   } catch (e) {
     toast(e.message, { kind: 'error' });
   } finally {
-    refreshing.delete(a.id);
+    refreshing.delete(id);
     notify();
   }
 }
@@ -109,11 +115,11 @@ export function usageItem() {
     five && five.resetsAt ? h('span.usage-reset', `↻ ${untilText(five.resetsAt)}`) : null,
     meter('wk', week),
     week && week.resetsAt ? h('span.usage-reset', `↻ ${untilText(week.resetsAt)}`) : null,
-    a && !noSwitching() ? h('button.icon-btn.usage-refresh', {
+    cur && !noSwitching() ? h('button.icon-btn.usage-refresh', {
       title: 'Refresh usage',
-      disabled: refreshing.has(a.id),
+      disabled: refreshing.has(usageId()),
       onclick: e => { e.stopPropagation(); void refreshInUse(); },
-    }, icon('refresh', refreshing.has(a.id) ? 'spin' : '')) : null);
+    }, icon('refresh', refreshing.has(usageId()) ? 'spin' : '')) : null);
 }
 
 /** The account panel. */
@@ -125,7 +131,7 @@ export async function accountsDialog() {
     h('div.modal-title', 'Claude accounts'),
     mac
       ? h('div.modal-detail.muted.accounts-mac', 'Switching accounts isn’t available on macOS yet. Usage still shows while Claude sessions run.')
-      : h('div.modal-detail.muted', 'Every Claude session uses the login in use. Pick a saved login to switch all of them, like /login does.'),
+      : h('div.modal-detail.muted', 'Every Claude session uses the login in use. Pick a saved login to switch all of them. After a /login in any session, you can save that login here too.'),
     current,
     body,
     h('div.modal-buttons',
@@ -147,13 +153,13 @@ export async function accountsDialog() {
       const week = live(u && u.weekly);
       return h(`div.account${a.inUse ? '.active' : ''}`, { dataset: { id: a.id } },
         h('div.account-main',
-          h('div.account-name', a.name, a.inUse ? h('span.account-tag', 'in use') : null),
+          h('div.account-name', a.name, a.inUse ? h('span.account-tag', 'in use') : a.expired ? h('span.account-warn', { title: 'Sign in to it again with /login in any session: that updates it here' }, 'expired') : null),
           h('div.account-who', whoText(a) || 'Saved login'),
           noFiveHour(u) ? null : h('div.account-usage', meter('5h', five), five ? h('span.muted', ` ${resetText(five.resetsAt)}`) : null),
           h('div.account-usage', meter('wk', week), week ? h('span.muted', ` ${resetText(week.resetsAt)}`) : null),
           u ? h('div.account-updated', `Updated ${timeText(u.at)}`) : null),
         h('div.account-actions',
-          a.inUse || mac ? null : h('button.btn.small', { onclick: () => use(a) }, 'Use'),
+          a.inUse || a.expired || mac ? null : h('button.btn.small', { onclick: () => use(a) }, 'Use'),
           h('button.icon-btn.account-refresh', { title: 'Refresh usage', disabled: loading.has(a.id), onclick: () => refresh(a) }, icon('refresh')),
           h('button.icon-btn', { title: 'Rename', onclick: () => rename(a) }, icon('edit')),
           h('button.icon-btn', { title: 'Forget this saved login', onclick: () => remove(a) }, icon('trash'))));
@@ -162,15 +168,9 @@ export async function accountsDialog() {
   render();
 
   async function use(a) {
-    const v = await confirmDialog({
-      title: `Switch every Claude session to “${a.name}”?`,
-      detail: 'Running sessions use it from their next request; new sessions start with it.',
-      buttons: [{ label: 'Switch', value: 'yes', primary: true }],
-    });
-    if (v !== 'yes') return;
     try {
       await call('accounts.use', { id: a.id });
-      toast(`Claude sessions now use “${a.name}”.`, { icon: 'claude', timeout: 4000 });
+      toast(`Claude sessions use “${a.name}” from their next request.`, { icon: 'claude', timeout: 4000 });
     } catch (e) {
       toast(e.message, { kind: 'error' });
     }

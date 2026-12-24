@@ -18,7 +18,7 @@ A light, Orca-style workspace for **repos → git worktrees → Claude Code sess
 - **Claude sessions manager**: every saved conversation by repo, worktree and folder, with search, filters, suggested cleanups (missing folders, empty, idle), select all and bulk delete
 - **Claude usage** (5-hour / weekly, time to reset) in the status bar, with a refresh button
 - **Restart Claude** (session menu, or “Restart all Claude sessions…” in the palette) to pick up a Claude update: the conversation continues, and a session that is working or has a draft restarts when it is free
-- **Saved Claude logins**: switch every session to another login or org in one click, like `/login`; refresh each account's usage
+- **Saved Claude logins**: switch every session to another login or org in one click; a `/login` in any session can be saved too, and saved logins stay up to date while they are in use
 
 **Repos and git**
 - Repos, git worktrees and plain folders in groups, in your own order, with your own icon and color

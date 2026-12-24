@@ -117,6 +117,24 @@ accounts.onSaved = a => {
   pushState();
   broadcast('toast', { kind: 'info', text: `Saved ${a.name}` });
 };
+let usageDue = false; // a login was switched to and its usage not read yet
+function checkLogin() {
+  let r;
+  try { r = accounts.checkLogin(); } catch (e) { return console.error(`skiffcode: couldn't check the Claude login: ${e.message}`); }
+  if (r.changed) pushState();
+  if (r.switched) usageDue = true;
+  // A login not used for hours has an expired token: Claude replaces it with its next request
+  if (usageDue && accounts.tokenValid()) {
+    usageDue = false;
+    void refreshCurrentUsage();
+  }
+  if (r.switched && r.unsaved) broadcast('login.unsaved', accounts.currentLogin());
+}
+/** The saved numbers of a login just switched to are from its last use. The bar shows those if this fails. */
+function refreshCurrentUsage() {
+  return accounts.refreshUsage(accounts.inUseId() || 'current').then(() => broadcast('usage', accounts.usage), () => {});
+}
+setInterval(checkLogin, 2000);
 
 // ------------------------------------------------------------------ clients
 
@@ -1035,8 +1053,8 @@ const api = {
     // The folder goes in the command itself: it beats the user's shell rc and survives a resume.
     return sessions.create({ kind: 'shell', repoPath: repo ? repo.path : root, worktreePath: root, name: `sign in · ${clean}`, command: `CLAUDE_CONFIG_DIR=${shq(scratch)} ${claudeBin(settings().claudeCommand)} auth login` });
   },
-  async 'accounts.use'({ id }) { await accounts.use(id); pushState(); },
-  'accounts.saveCurrent'({ name }) { const a = accounts.saveCurrent(name); pushState(); return a; },
+  async 'accounts.use'({ id }) { await accounts.use(id); pushState(); checkLogin(); },
+  'accounts.saveCurrent'({ name }) { const a = accounts.saveCurrent(name); pushState(); void refreshCurrentUsage(); return a; },
   'accounts.rename'({ id, name }) { accounts.rename(id, name); },
   'accounts.remove'({ id }) { accounts.remove(id); pushState(); },
   async 'accounts.refreshUsage'({ id }) {

@@ -1370,17 +1370,16 @@ const G = {};
     assert.ok(!fs.existsSync(path.join(claudeHome, '.credentials.json')), 'adding never changes the login in use');
     await page.click('.sb-item.usage');
     await page.waitForSelector('.accounts-modal .account:has-text("Work") .account-who >> text=work@example.test');
-    // Use: confirm, then the shared login is Work's
+    // Use: the shared login is Work's at once
     await page.click('.accounts-modal .account:has-text("Work") .btn >> text=Use');
-    await page.click('.modal:not(.accounts-modal) .btn >> text=Switch');
     await page.waitForSelector('.accounts-modal .account.active:has-text("Work") .account-tag >> text=in use');
     await page.waitForSelector('.accounts-modal .accounts-current >> text=Signed in now: work@example.test');
     assert.match(JSON.parse(fs.readFileSync(path.join(claudeHome, '.credentials.json'), 'utf8')).claudeAiOauth.accessToken, /^at-work-/);
     assert.equal(JSON.parse(fs.readFileSync(path.join(claudeHome, '.claude.json'), 'utf8')).oauthAccount.emailAddress, 'work@example.test');
     await page.click('.accounts-modal .account:has-text("Home") .btn >> text=Use');
-    await page.click('.modal:not(.accounts-modal) .btn >> text=Switch');
     await page.waitForSelector('.accounts-modal .account.active:has-text("Home") .account-tag >> text=in use');
     assert.equal(await page.locator('.accounts-modal .account.active').count(), 1, 'the tag moved');
+    await page.waitForSelector('.accounts-modal .account.active .usage-meter.ok:has-text("37%")'); // read by the switch
     // refresh reads usage for that account
     await page.click('.accounts-modal .account:has-text("Work") .account-refresh');
     await page.waitForSelector('.accounts-modal .account:has-text("Work") .usage-meter.ok:has-text("37%")');
@@ -1388,7 +1387,7 @@ const G = {};
     await shot('08-accounts');
     await page.click('.accounts-modal .btn >> text=Done');
     await page.waitForSelector('.sb-item.usage .usage-acct >> text=Home');
-    assert.equal(await page.locator('.sb-item.usage .usage-meter.unknown').count(), 2, 'no usage reported for Home yet');
+    assert.equal(await page.locator('.sb-item.usage .usage-meter.ok:has-text("37%")').count(), 1, 'the switch read its usage');
     const st = JSON.parse(fs.readFileSync(path.join(HOME, 'state.json'), 'utf8'));
     assert.deepEqual(st.prefs.accounts.map(a => a.name), ['Work', 'Home']);
   });
@@ -1396,7 +1395,8 @@ const G = {};
   await step('status bar: the refresh button reads usage for the login in use, without opening the account panel', async () => {
     if (process.platform === 'darwin') return console.log('  - skipped on macOS (no saved logins to refresh)');
     await page.waitForSelector('.sb-item.usage .usage-acct >> text=Home');
-    assert.equal(await page.locator('.sb-item.usage .usage-meter.unknown').count(), 2, 'no usage for Home yet');
+    await page.evaluate(() => import('/js/store.js').then(m => { m.store.usage = {}; m.notify(); }));
+    await page.waitForFunction(() => document.querySelectorAll('.sb-item.usage .usage-meter.unknown').length === 2);
     await page.click('.sb-item.usage .usage-refresh');
     await page.waitForSelector('.sb-item.usage .usage-meter.ok:has-text("37%")');
     assert.equal(await page.locator('.accounts-modal').count(), 0, 'the click did not open the panel');
