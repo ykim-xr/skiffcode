@@ -9,7 +9,7 @@ import { handleAlert, updateTitle, askNotifications, notificationsAllowed, playS
 import * as models from './models.js';
 import { newWorktreeDialog } from './worktree-dialog.js';
 import { usageItem, accountsDialog } from './accounts.js';
-import { editorFont, terminalFont, fontName, hasFont, suggestedFonts, automaticFont } from './fonts.js';
+import { editorFont, terminalFont, fontName, hasFont, availableFonts, automaticFont } from './fonts.js';
 import { resumeDialog, offerPastConversations } from './resume-dialog.js';
 import { sessionManager } from './session-manager.js';
 import { applyColors, colorsDialog, defineEditorTheme } from './colors.js';
@@ -724,6 +724,17 @@ function toggleMute() {
 
 // ------------------------------------------------------------------ settings
 
+async function pickFont(input) {
+  const { names, complete } = await availableFonts();
+  const current = fontName(input.value);
+  const item = (label, value) => ({ label, value, detail: value === current ? 'current' : null });
+  const picked = await quickPick([item(`Automatic (${automaticFont()})`, ''), ...names.map(n => item(n, n))], {
+    placeholder: 'Search fonts',
+    title: complete ? 'Fixed-width fonts on this computer' : 'Common coding fonts found on this computer. The browser didn’t share the full list; you can type any other name in Settings.',
+  });
+  if (picked !== undefined) input.value = picked;
+}
+
 async function openSettings() {
   const s = { ...store.settings };
   const field = (label, input, hint) => h('label.setting', h('span.setting-label', label), input, hint ? h('span.setting-hint', hint) : null);
@@ -731,6 +742,7 @@ async function openSettings() {
   const num = (k, def, min, max) => h('input.input', { type: 'number', min: String(min), max: String(max), value: String(s[k] ?? def), 'data-key': k, 'data-type': 'num', 'data-default': String(def) });
   const check = k => h('input', { type: 'checkbox', checked: s[k] ? true : undefined, 'data-key': k, 'data-type': 'bool' });
   const select = (k, opts) => h('select.input', { 'data-key': k }, opts.map(([v, l]) => h('option', { value: v, selected: s[k] === v ? true : undefined }, l)));
+  const fontInput = h('input.input', { value: s.fontFamily || '', placeholder: `Automatic (${automaticFont()})`, 'data-key': 'fontFamily' });
   const form = h('div.settings',
     h('div.setting', h('span.setting-label', 'Panel colors'), h('button.btn', { type: 'button', onclick: () => colorsDialog() }, icon('palette'), 'Choose…'), h('span.setting-hint', 'Background of the sidebar, editor & terminals, bottom panel and right panel.')),
     field('Sidebar density', select('density', [['comfortable', 'Comfortable'], ['compact', 'Compact']]), 'Compact fits more sessions on screen.'),
@@ -753,8 +765,7 @@ async function openSettings() {
     h('div.setting', h('span.setting-label', 'Alert sounds'), h('button.btn', { type: 'button', onclick: () => soundsDialog() }, icon('unmute'), 'Choose sounds & volume…'), h('span.setting-hint', 'A sound for each alert (or your own file), and the volume.')),
     field('Desktop notifications', check('desktopNotifications'), notificationsAllowed() ? 'Allowed in this browser.' : h('button.btn.small', { onclick: async e => { e.preventDefault(); const r = await askNotifications(); toast(r === 'granted' ? 'Notifications allowed.' : 'Notifications are blocked in this browser’s site settings.'); } }, 'Allow in this browser')),
     h('h3', 'Editor and terminals'),
-    field('Font', h('input.input', { value: s.fontFamily || '', placeholder: `Automatic (${automaticFont()})`, list: 'font-names', 'data-key': 'fontFamily' }), 'Any font installed on this computer, ideally a coding font. Empty = automatic.'),
-    h('datalist', { id: 'font-names' }, suggestedFonts().map(n => h('option', { value: n }))),
+    field('Font', h('div.setting-pick', fontInput, h('button.btn', { type: 'button', onclick: () => pickFont(fontInput) }, 'Choose…')), 'Any font installed on this computer, ideally a coding font. Empty = automatic.'),
     field('Font size', num('fontSize', 13, 9, 24)));
   const v = await confirmDialog({ title: 'Settings', detail: form, buttons: [{ label: 'Save', value: 'save', primary: true }] });
   if (v !== 'save') return;

@@ -2855,6 +2855,34 @@ const G = {};
     await page.evaluate(() => import('/js/rpc.js').then(r => r.call('settings.set', { values: { fontFamily: '' } })).then(v => import('/js/store.js').then(m => { m.store.settings = v; })));
   });
 
+  await step('settings: Choose lists the installed fixed-width fonts, or the common ones when the browser refuses', async () => {
+    const labels = () => page.locator('.qp .qp-label').allTextContents();
+    const fontsAre = answer => page.evaluate(a => {
+      window.queryLocalFonts = async () => {
+        if (!a) throw new DOMException('refused', 'NotAllowedError');
+        return a.map(family => ({ family }));
+      };
+    }, answer);
+    await page.click('.sb-item[title="Settings"]');
+    await fontsAre(['Courier New', 'Arial', 'Courier New']);
+    await page.click('.setting-pick .btn');
+    await page.waitForSelector('.qp-title:text-is("Fixed-width fonts on this computer")');
+    const listed = await labels();
+    assert.match(listed[0], /^Automatic \(/);
+    assert.deepEqual(listed.slice(1), ['Courier New'], 'each family once, without proportional fonts');
+    await page.click('.qp-item >> text=Courier New');
+    assert.equal(await page.inputValue('[data-key="fontFamily"]'), 'Courier New');
+    await fontsAre(null);
+    await page.click('.setting-pick .btn');
+    await page.waitForSelector('.qp-title >> text=didn’t share the full list');
+    assert.ok((await labels()).includes('Courier New'), 'the common fonts that are installed');
+    await page.click('.qp-item >> text=Automatic');
+    assert.equal(await page.inputValue('[data-key="fontFamily"]'), '');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('.modal-back', { state: 'detached' });
+    await page.evaluate(() => { delete window.queryLocalFonts; });
+  });
+
   await step('terminal paths: an emoji before a path does not shift the link', async () => {
     const W = '.workspace:not(.hidden)';
     await freshMain();
