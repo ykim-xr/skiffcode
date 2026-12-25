@@ -9,6 +9,7 @@ import { handleAlert, updateTitle, askNotifications, notificationsAllowed, playS
 import * as models from './models.js';
 import { newWorktreeDialog } from './worktree-dialog.js';
 import { usageItem, accountsDialog } from './accounts.js';
+import { editorFont, terminalFont, fontName, hasFont, suggestedFonts, automaticFont } from './fonts.js';
 import { resumeDialog, offerPastConversations } from './resume-dialog.js';
 import { sessionManager } from './session-manager.js';
 import { applyColors, colorsDialog, defineEditorTheme } from './colors.js';
@@ -751,7 +752,9 @@ async function openSettings() {
     field('Sound', check('sound')),
     h('div.setting', h('span.setting-label', 'Alert sounds'), h('button.btn', { type: 'button', onclick: () => soundsDialog() }, icon('unmute'), 'Choose sounds & volume…'), h('span.setting-hint', 'A sound for each alert (or your own file), and the volume.')),
     field('Desktop notifications', check('desktopNotifications'), notificationsAllowed() ? 'Allowed in this browser.' : h('button.btn.small', { onclick: async e => { e.preventDefault(); const r = await askNotifications(); toast(r === 'granted' ? 'Notifications allowed.' : 'Notifications are blocked in this browser’s site settings.'); } }, 'Allow in this browser')),
-    h('h3', 'Editor'),
+    h('h3', 'Editor and terminals'),
+    field('Font', h('input.input', { value: s.fontFamily || '', placeholder: `Automatic (${automaticFont()})`, list: 'font-names', 'data-key': 'fontFamily' }), 'Any font installed on this computer, ideally a coding font. Empty = automatic.'),
+    h('datalist', { id: 'font-names' }, suggestedFonts().map(n => h('option', { value: n }))),
     field('Font size', num('fontSize', 13, 9, 24)));
   const v = await confirmDialog({ title: 'Settings', detail: form, buttons: [{ label: 'Save', value: 'save', primary: true }] });
   if (v !== 'save') return;
@@ -763,11 +766,14 @@ async function openSettings() {
       const n = Math.round(Number(el.value));
       values[k] = el.value.trim() === '' || !Number.isFinite(n) ? Number(el.dataset.default) : Math.min(Number(el.max), Math.max(Number(el.min), n));
     } else if (k === 'claudeArgs' || k === 'copyToWorktree') values[k] = splitArgs(el.value);
+    else if (k === 'fontFamily') values[k] = fontName(el.value);
     else values[k] = el.value.trim();
   }
-  const oldSize = store.settings.fontSize || 13;
+  const { fontSize: oldSize, fontFamily: oldFont } = store.settings;
   store.settings = await call('settings.set', { values });
-  if (store.settings.fontSize !== oldSize) applyFontSize(store.settings.fontSize);
+  const { fontSize, fontFamily } = store.settings;
+  if (fontSize !== oldSize || fontFamily !== oldFont) applyFont();
+  if (fontFamily && fontFamily !== oldFont && !hasFont(fontFamily)) return toast(`The font “${fontFamily}” isn’t installed on this computer, so ${automaticFont()} is used.`, { kind: 'warn' });
   toast('Settings saved.', { timeout: 2000 });
 }
 
@@ -807,13 +813,15 @@ function joinArgs(list) {
   return list.map(a => (/^[\w@%+=:,./~-]+$/.test(a) ? a : `"${a.replace(/["\\]/g, '\\$&')}"`)).join(' ');
 }
 
-function applyFontSize(n) {
+function applyFont() {
+  const { fontSize } = store.settings;
   for (const ws of app.workspaces.values()) {
     for (const t of ws.allTabs()) {
       const ed = t.editor || (t.view && t.view.editor);
-      if (ed) ed.updateOptions({ fontSize: n });
+      if (ed) ed.updateOptions({ fontSize, fontFamily: editorFont() });
       if (t.term) {
-        t.term.options.fontSize = n;
+        t.term.options.fontSize = fontSize;
+        t.term.options.fontFamily = terminalFont();
         t.layout();
       }
     }

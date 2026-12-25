@@ -782,24 +782,29 @@ const G = {};
   const jumpTitle = () => page.getAttribute('.sidebar-actions button[title^="Jump to"]', 'title');
 
 
-  await step('settings: 0 minutes stays 0, quoted arguments keep their spaces, font size applies to open editors', async () => {
+  await step('settings: 0 minutes stays 0, quoted arguments keep their spaces, font and size apply to open editors', async () => {
     await page.click('.sb-item[title="Settings"]');
     await page.waitForSelector('.modal-title:text-is("Settings")');
     await page.fill('[data-key="unloadAfterMinutes"]', '0');
     await page.fill('[data-key="claudeArgs"]', '--append-system-prompt "a b"');
     await page.fill('[data-key="fontSize"]', '16');
+    await page.fill('[data-key="fontFamily"]', `No "Such' Font`);
     await page.click('.modal-buttons .btn.primary');
     const s = await prefsWhen(p => p.fontSize === 16);
     assert.equal(s.unloadAfterMinutes, 0);
+    assert.equal(s.fontFamily, 'No Such Font', 'no quotes that would break the font list');
+    await page.waitForSelector('.toast.warn >> text=The font “No Such Font” isn’t installed');
     assert.deepEqual(s.claudeArgs, ['--append-system-prompt', 'a b']);
     await page.waitForFunction(() => window.skiffcode.active.allTabs().some(t => t.kind === 'file' && t.editor && t.editor._opts.fontSize === 16), null, { timeout: 3000 });
+    const fonts = await page.evaluate(() => window.skiffcode.active.allTabs().map(t => t.editor || (t.view && t.view.editor)).filter(Boolean).map(ed => (ed._opts || ed.getModifiedEditor()._opts).fontFamily));
+    assert.ok(fonts.length && fonts.every(f => /^'No Such Font', 'Cascadia Code', .*monospace$/.test(f)), fonts.join('\n'));
     await page.click('.sb-item[title="Settings"]');
     await page.waitForSelector('.modal-title:text-is("Settings")');
     assert.equal(await page.inputValue('[data-key="claudeArgs"]'), '--append-system-prompt "a b"');
     assert.equal(await page.inputValue('[data-key="unloadAfterMinutes"]'), '0');
     await page.keyboard.press('Escape');
     await page.waitForSelector('.modal-back', { state: 'detached' });
-    await page.evaluate(() => import('/js/rpc.js').then(r => r.call('settings.set', { values: { unloadAfterMinutes: 30, claudeArgs: [], fontSize: 13 } })).then(v => import('/js/store.js').then(m => { m.store.settings = v; })));
+    await page.evaluate(() => import('/js/rpc.js').then(r => r.call('settings.set', { values: { unloadAfterMinutes: 30, claudeArgs: [], fontSize: 13, fontFamily: '' } })).then(v => import('/js/store.js').then(m => { m.store.settings = v; })));
   });
 
   await step('keyboard shortcuts: record keys (plain and reserved keys refused), take one from another action, apply at once', async () => {
@@ -2829,6 +2834,25 @@ const G = {};
     await sleep(100);
     assert.equal(await page.locator('.menu').count(), 1, 'it stays open otherwise');
     await page.evaluate(() => import('/js/dialogs.js').then(m => m.closeMenu()));
+  });
+
+  await step('settings: the font applies to an open terminal and to a new one', async () => {
+    let shells = 0;
+    const newShell = async () => {
+      await page.evaluate(() => window.skiffcode.actions.newSession(null, 'shell'));
+      await page.waitForFunction(n => window.skiffcode.active.allTabs().filter(t => t.term && t.attached).length === n, ++shells);
+    };
+    await freshMain();
+    shells = await page.evaluate(() => window.skiffcode.active.allTabs().filter(t => t.term).length);
+    await newShell();
+    await page.click('.sb-item[title="Settings"]');
+    await page.fill('[data-key="fontFamily"]', 'No Such Font');
+    await page.click('.modal-buttons .btn.primary');
+    await page.waitForSelector('.toast.warn >> text=isn’t installed');
+    await newShell();
+    const fonts = await page.evaluate(() => window.skiffcode.active.allTabs().filter(t => t.term).map(t => t.term.options.fontFamily));
+    assert.ok(fonts.length >= 2 && fonts.every(f => /^'No Such Font', 'Cascadia Mono', .*monospace$/.test(f)), fonts.join('\n'));
+    await page.evaluate(() => import('/js/rpc.js').then(r => r.call('settings.set', { values: { fontFamily: '' } })).then(v => import('/js/store.js').then(m => { m.store.settings = v; })));
   });
 
   await step('terminal paths: an emoji before a path does not shift the link', async () => {

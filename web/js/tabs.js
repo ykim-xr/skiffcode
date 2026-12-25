@@ -6,6 +6,7 @@ import * as models from './models.js';
 import { store, session } from './store.js';
 import { stateLabel, sessionIcon } from './sidebar.js';
 import { termBackground } from './colors.js';
+import { editorFont, terminalFont } from './fonts.js';
 import { isInternal, isExternal, takeExternal, dropOnTerminal, hasType } from './dnd.js';
 import { toast, confirmDialog } from './dialogs.js';
 import { FileViewTab, WebTab, openLink, LINK_HINT } from './viewers.js';
@@ -15,7 +16,7 @@ import { contextMenu } from './dialogs.js';
 export const editorOptions = () => ({
   theme: 'skiffcode-dark',
   fontSize: store.settings.fontSize || 13,
-  fontFamily: "'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace",
+  fontFamily: editorFont(),
   automaticLayout: true,
   minimap: { enabled: true, scale: 1, renderCharacters: false },
   scrollBeyondLastLine: false,
@@ -388,7 +389,7 @@ export class TerminalTab extends Tab {
     this.banner = h('div.term-banner.hidden');
     this.el.append(this.banner, this.host);
     this.term = new Terminal({
-      fontFamily: "'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace",
+      fontFamily: terminalFont(),
       fontSize: store.settings.fontSize || 13,
       lineHeight: 1.15,
       cursorBlink: true,

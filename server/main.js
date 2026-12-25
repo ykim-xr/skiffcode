@@ -91,6 +91,7 @@ const DEFAULT_SETTINGS = {
   volume: 70, // 0–100, for every alert sound
   desktopNotifications: true,
   fontSize: 13,
+  fontFamily: '', // for terminals and the editor; '' = automatic (web/js/fonts.js)
   shortcutsEnabled: true, // off: only the command palette key stays SkiffCode's
   keybindings: {}, // action id -> key ('ctrl+alt+b'), '' = no key; unset = default (web/js/keybindings.js)
 };

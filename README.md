@@ -39,7 +39,7 @@ A light, Orca-style workspace for **repos → git worktrees → Claude Code sess
 - **Select several files and folders** in the Files panel with Ctrl+click and Shift+click, then delete them together (right-click or the Delete key)
 - **Web pages in a tab**: Ctrl+click a link in a terminal or the editor to open it inside SkiffCode (a plain click in a terminal opens your browser), or the globe button for a new tab where you type a web address or paste a file path; sites that refuse to be embedded get an “Open in your browser” button
 - Terminals: select and right-click to copy, right-click to paste; Ctrl+C copies a selection, Ctrl+V pastes
-- Panel background colors, comfortable or compact sidebar, idle worktrees unload to save memory
+- Panel background colors, your own font for terminals and the editor, comfortable or compact sidebar, idle worktrees unload to save memory
 
 <br clear="right">
 
